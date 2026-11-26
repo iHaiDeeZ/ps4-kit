@@ -167,6 +167,31 @@ function(ps4_kit_link_mesa target)
     target_link_libraries(${target} PRIVATE ${PS4_SYSROOT}/lib/libz.a -lSceVideoOut -lSceSystemService)
 endfunction()
 
+# --- Direct3D 12 (vkd3d on RADV) ---------------------------------------------------------------
+# Built by gpu/build-vkd3d.sh. A D3D12 port's code gets vkd3d's headers through include/d3d (<d3d12.h>,
+# <dxgi1_4.h>, <d3dcompiler.h>, ...: gpu/ps4_d3d12.h says what is there and what isn't), and the target
+# links vkd3d with the kit's D3D12CreateDevice and DXGI swap chain on VideoOut (gpu/ps4_d3d12.c), on top of
+# ps4_kit_link_mesa. Only the files that use D3D12 need PS4_VKD3D_INCLUDE_DIRS (their own Win32 layer
+# first: vkd3d's headers declare its functions ms_abi).
+if (DEFINED ENV{PS4_VKD3D_BUILD})
+    set(_ps4_vkd3d_default $ENV{PS4_VKD3D_BUILD})
+else ()
+    set(_ps4_vkd3d_default $ENV{HOME}/ps4kit-build/build/vkd3d)
+endif ()
+set(PS4_VKD3D_BUILD "${_ps4_vkd3d_default}" CACHE PATH "vkd3d PS4 build directory (gpu/build-vkd3d.sh)")
+get_filename_component(_ps4_vkd3d_src_default "${PS4_VKD3D_BUILD}/../../src/vkd3d-2.1" ABSOLUTE)
+set(PS4_VKD3D_SRC "${_ps4_vkd3d_src_default}" CACHE PATH "vkd3d source tree (its include/ has the D3D12 headers)")
+set(PS4_VKD3D_INCLUDE_DIRS ${PS4_KIT_DIR}/gpu/include/d3d ${PS4_VKD3D_SRC}/include ${PS4_MESA_SRC}/include)
+function(ps4_kit_link_vkd3d target)
+    ps4_kit_link_mesa(${target})
+    target_sources(${target} PRIVATE ${PS4_KIT_DIR}/gpu/ps4_d3d12.c)
+    set_source_files_properties(${PS4_KIT_DIR}/gpu/ps4_d3d12.c PROPERTIES
+        INCLUDE_DIRECTORIES "${PS4_VKD3D_SRC}/include;${PS4_MESA_SRC}/include;${PS4_KIT_DIR}/gpu"
+        COMPILE_OPTIONS "-std=gnu11")
+    target_link_libraries(${target} PRIVATE ${PS4_VKD3D_BUILD}/libvkd3d-utils.a ${PS4_VKD3D_BUILD}/libvkd3d.a
+                          ${PS4_VKD3D_BUILD}/libvkd3d-shader.a)
+endfunction()
+
 # --- eboot.bin ---------------------------------------------------------------------------------
 # ELF -> <binary dir>/<target>_eboot/eboot.bin (fake SELF), then check the result: PacBrew's
 # create-fself (Nov 2024) predates OpenOrbis create-fself 626d440, and depending on the size of
@@ -206,6 +231,11 @@ function(ps4_kit_app target)
     foreach (fn openat fstatat unlinkat fchdir fchmodat getcwd realpath utimensat malloc_usable_size)
         target_link_options(${target} PRIVATE --undefined=${fn})
     endforeach ()
+    # Code from Windows names its import libraries with #pragma comment(lib, "d3d12.lib"); clang puts
+    # them in an ELF object's .deplibs and lld then looks for them ("unable to find library from
+    # dependent library specifier", God of War: Ascension's D3D12 renderer). Nothing on the PS4 is
+    # linked that way: ignore them all.
+    target_link_options(${target} PRIVATE --no-dependent-libraries)
     # The PS4 resolver and module loader (ps4_net.cpp, ps4_modules.cpp); netfs's protocol libraries
     # from the sysroot.
     if (PS4_KIT_NETFS)
