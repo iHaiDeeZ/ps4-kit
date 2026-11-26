@@ -66,6 +66,10 @@ PS4_WEAK void ps4_hang_guest_threads(int fd);  // the emulator's (Crema)
 PS4_WEAK void ps4_heap_private_arena(const char* name);  // the runtime's
 
 extern "C" int pthread_getthreadid_np(void);  // libkernel (FreeBSD libthr)
+// How deep a thread is in the heap's functions and in the one stdio lock (ps4_runtime.cpp, ps4_stdio.cpp):
+// thread-local, read by the dump signal's handler on the thread itself.
+extern "C" int ps4_heap_depth(void);
+extern "C" int ps4_stdio_depth(void);
 // Declared by hand under other names: the toolchain headers give some of these other prototypes
 // (SRB2's build failed on the clash).
 extern "C" int32_t ps4k_sceKernelQueryMemoryProtection(void* address, void** start, void** end,
@@ -651,6 +655,9 @@ struct WatchedThread {
     bool in_umtx = false;
     uint64_t umtx_obj = 0, umtx_op = 0, umtx_val = 0, umtx_obj2 = 0;
     uint32_t umtx_words[4] = {}, umtx_words2[4] = {};
+    // Inside the heap's functions / the stdio lock when interrupted (waiting for its lock or holding it):
+    // in a freeze, the thread that holds one is the one everything else waits behind.
+    int heap_depth = 0, stdio_depth = 0;
     std::atomic<int> done{0};
 };
 WatchedThread g_watched[kMaxWatched];
@@ -751,6 +758,8 @@ void dumpHandler(int, siginfo_t*, void* context) {
                 t.frames[n++] = toElf(*p);
         }
         t.frame_count = n;
+        t.heap_depth = ps4_heap_depth();
+        t.stdio_depth = ps4_stdio_depth();
         t.done.store(1, std::memory_order_release);
         return;
     }
@@ -862,6 +871,11 @@ extern "C" void ps4_dump_thread_stacks(const char* path, const char* reason) {
                  in_eboot ? "elf " : "(system/JIT) ", static_cast<unsigned long long>(in_eboot ? toElf(t.rip) : t.rip),
                  inSyscall(t.rip) ? " (in a system call)" : "");
         writeLine(fd, line);
+        if (t.heap_depth || t.stdio_depth) {
+            snprintf(line, sizeof(line), "   inside%s%s (waiting for its lock or holding it)\n",
+                     t.heap_depth ? " the heap" : "", t.stdio_depth ? (t.heap_depth ? " and stdio" : " stdio") : "");
+            writeLine(fd, line);
+        }
         // in translated guest code: which guest function (the emulator's, Crema: PPCRecompiler.cpp)
         if (!in_eboot && !isSystem(t.rip) && ps4_crash_jit_info)
             ps4_crash_jit_info(fd, t.rip, 1);

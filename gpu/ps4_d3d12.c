@@ -310,6 +310,15 @@ static void record_blit(struct swapchain* sc, VkCommandBuffer cmd, uint32_t buff
                               NULL, 1, &barrier);
 }
 
+// Every Present's counts, for ps4_d3d12_present_stats (an app's watchdog reads them: a frozen game is one
+// whose count stands still).
+static void publish_counts(const struct swapchain* sc) {
+    pthread_mutex_lock(&s_stats_lock);
+    s_stats.presents = sc->presents;
+    s_stats.dropped = sc->dropped;
+    pthread_mutex_unlock(&s_stats_lock);
+}
+
 static HRESULT STDMETHODCALLTYPE sc_Present(IDXGISwapChain3* iface, UINT sync_interval, UINT flags) {
     struct swapchain* sc = impl_from_swapchain(iface);
     if (flags & DXGI_PRESENT_TEST) return S_OK;
@@ -324,6 +333,7 @@ static HRESULT STDMETHODCALLTYPE sc_Present(IDXGISwapChain3* iface, UINT sync_in
     if (vr == VK_NOT_READY || vr == VK_TIMEOUT) {
         vkd3d_release_vk_queue(sc->queue);
         sc->dropped++;
+        publish_counts(sc);
         return S_OK;
     }
     if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
@@ -363,12 +373,7 @@ static HRESULT STDMETHODCALLTYPE sc_Present(IDXGISwapChain3* iface, UINT sync_in
         return DXGI_ERROR_DEVICE_REMOVED;
     }
     sc->presents++;
-    if ((sc->presents & 63) == 1) {
-        pthread_mutex_lock(&s_stats_lock);
-        s_stats.presents = sc->presents;
-        s_stats.dropped = sc->dropped;
-        pthread_mutex_unlock(&s_stats_lock);
-    }
+    publish_counts(sc);
     return S_OK;
 }
 
