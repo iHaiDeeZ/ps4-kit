@@ -38,6 +38,8 @@
 #include <immintrin.h>
 
 #include <atomic>
+#include <mutex>
+#include <vector>
 #include <memory>
 #include <thread>
 
@@ -461,6 +463,12 @@ mspace createHeap() {
             if (mspace msp = createDirectHeap((g_opt.direct_max + 2 * MB - 1) & ~(2 * MB - 1)))
                 return msp;
         }
+        // A direct_max over the largest candidate: that size itself first (Wisp's web process asks for
+        // 1.5 GiB; the candidates stop at 1 GiB, which is what it got before)
+        if (g_opt.direct_max > candidates[0]) {
+            if (mspace msp = createDirectHeap((g_opt.direct_max + 2 * MB - 1) & ~(2 * MB - 1)))
+                return msp;
+        }
         for (size_t size : candidates) {
             if (size > g_opt.direct_max || size < 256 * MB)
                 continue;
@@ -554,6 +562,11 @@ off_t g_overflowPhys[MAX_OVERFLOW_CAP] = {};
 // the size of this thread's allocation now being made (an overflow heap of regular flexible memory
 // takes it whole)
 __attribute__((tls_model("initial-exec"))) thread_local size_t t_want = 0;
+// The operation in progress, for error reports (thread-local: allocations happen on any thread).
+// initial-exec: the executable's own TLS, so access never goes through __tls_get_addr. (Here, above
+// the overflow heaps: their lines say which request did not fit.)
+__attribute__((tls_model("initial-exec"))) thread_local const char* t_op = "?";
+__attribute__((tls_model("initial-exec"))) thread_local const void* t_caller = nullptr;
 constinit std::atomic<int64_t> g_overflowInUse[MAX_OVERFLOW_CAP];
 constinit std::atomic<int> g_overflowPins[MAX_OVERFLOW_CAP];
 constinit std::atomic<bool> g_overflowClosing[MAX_OVERFLOW_CAP];
@@ -687,16 +700,16 @@ bool addOverflowHeap(int seen) {
             if (slot == count)
                 __atomic_store_n(&g_overflowCount, count + 1, __ATOMIC_RELEASE);
             heapLog("heap: heaps full: overflow heap %d of %d, %zu MiB of direct memory at %p (largest free "
-                    "direct block was %zu MiB)\n",
-                    slot + 1, g_opt.max_overflow_heaps, size / MB, base, largest / MB);
+                    "direct block was %zu MiB), for %s(%zu) from elf 0x%llx\n",
+                    slot + 1, g_opt.max_overflow_heaps, size / MB, base, largest / MB, t_op, t_want, elf(t_caller));
             added = true;
             break;
         }
         if (!added) {
             g_overflowExhausted = true;
             heapLog("heap: heaps full and no direct memory to spare for another overflow heap (largest free "
-                    "block %zu MiB)\n",
-                    largest / MB);
+                    "block %zu MiB), for %s(%zu) from elf 0x%llx\n",
+                    largest / MB, t_op, t_want, elf(t_caller));
         }
     }
     g_overflowLock.unlock();
@@ -1185,10 +1198,6 @@ void giveAutoArena() {
 
 // --- Checks and reports ------------------------------------------------------------------------------
 
-// The operation in progress, for error reports (thread-local: allocations happen on any thread).
-// initial-exec: the executable's own TLS, so access never goes through __tls_get_addr.
-__attribute__((tls_model("initial-exec"))) thread_local const char* t_op = "?";
-__attribute__((tls_model("initial-exec"))) thread_local const void* t_caller = nullptr;
 int g_errors = 0;
 
 // Checks the heap's control block before every operation; the first time it is found
@@ -1405,8 +1414,9 @@ void* __wrap_memalign(size_t alignment, size_t size) {
 // posix_memalign and aligned_alloc in libc.a are built on __memalign.
 void* __wrap___memalign(size_t alignment, size_t size) { return __wrap_memalign(alignment, size); }
 
-// musl's malloc_usable_size would read our chunks as its own (optional wrap: nothing in the ports
-// called it, but a library that does would get garbage).
+// musl's malloc_usable_size reads our chunks as its own, and says 2 bytes too many (our chunks have
+// footers): Skia sizes its arrays with it and wrote into the next chunk's footer (Wisp v00.07).
+// Wrapped by default since then (ps4-kit.cmake).
 size_t __wrap_malloc_usable_size(void* ptr) { return ptr && ownsPointer(ptr) ? mspace_usable_size(ptr) : 0; }
 
 // --- Arenas --------------------------------------------------------------------------------------------
@@ -2114,12 +2124,101 @@ namespace {
 // CE-34878-0 (suspected when Minecraft's menus appear). SMW and SSBU raised it to 4 MiB for their
 // NVN replay thread and RADV's compiles (ps4_kit_set_min_thread_stack).
 size_t g_minThreadStack = 2 * 1024 * 1024;
+// A thread whose stack size was never set (no attributes, or attributes still at the system's
+// default) gets this much instead of the system's default (ps4_kit_set_default_thread_stack; 0: the
+// system's). The app's main process defaults to 2 MiB a thread, where every stack comes out of the
+// flexible memory pool the app's processes share (Wisp v00.12's UI: 13 threads, 26 MiB).
+size_t g_defaultThreadStack = 0;
 int g_boostPriority = 650;
+
+// pthread_attr_init's stack size in this process
+size_t systemDefaultThreadStack() {
+    static const size_t value = [] {
+        pthread_attr_t probe;
+        size_t size = 0;
+        if (pthread_attr_init(&probe) == 0) {
+            pthread_attr_getstacksize(&probe, &size);
+            pthread_attr_destroy(&probe);
+        }
+        return size;
+    }();
+    return value;
+}
 
 struct ThreadStart {
     void* (*start)(void*);
     void* arg;
+    void* stack;   // a stack from the heap (g_stacksFromHeap), else null
 };
+
+// --- Thread stacks from the heap (ps4_kit_set_thread_stacks_from_heap) ------------------------------
+// The system takes every thread's stack from the flexible memory pool the app's processes share
+// (~450 MiB for all of them, with every program image in it: Wisp's web process had 62 threads, 25 MiB
+// of stacks). Asked for, the kit takes them from the heap instead (direct memory: the app's gigabytes),
+// a guard page under each, and gives them to the system with pthread_attr_setstack. A thread's stack
+// is still under it as it ends, so its end only notes it (a key's destructor, the last thing the
+// thread runs) and the stack goes back to the heap a few seconds later.
+bool g_stacksFromHeap = false;
+constexpr size_t kStackGuard = 16 * 1024;   // a kernel page
+pthread_key_t g_stackKey;
+std::atomic<int> g_stackKeyState{0};
+std::mutex g_stackGraveLock;
+struct GraveStack {
+    void* block;
+    uint64_t ended;   // ms
+};
+std::vector<GraveStack> g_stackGraves;
+
+uint64_t stackClockMs() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<uint64_t>(now.tv_sec) * 1000 + static_cast<uint64_t>(now.tv_nsec) / 1000000;
+}
+
+void stackEnded(void* block) {
+    std::lock_guard<std::mutex> guard(g_stackGraveLock);
+    g_stackGraves.push_back({block, stackClockMs()});
+}
+
+// stacks of threads that ended at least 3 s ago, back to the heap
+void freeEndedStacks() {
+    std::vector<void*> done;
+    {
+        std::lock_guard<std::mutex> guard(g_stackGraveLock);
+        const uint64_t now = stackClockMs();
+        for (size_t i = 0; i < g_stackGraves.size();) {
+            if (now - g_stackGraves[i].ended >= 3000) {
+                done.push_back(g_stackGraves[i].block);
+                g_stackGraves[i] = g_stackGraves.back();
+                g_stackGraves.pop_back();
+            } else {
+                i++;
+            }
+        }
+    }
+    for (void* block : done) {
+        ps4k_sceKernelMprotect(block, kStackGuard, 3);
+        free(block);
+    }
+}
+
+// attr's settings other than the stack (it may be shared with other threads: never changed here)
+void copyThreadAttr(const pthread_attr_t* from, pthread_attr_t* to) {
+    if (!from)
+        return;
+    int detach = PTHREAD_CREATE_JOINABLE;
+    if (pthread_attr_getdetachstate(from, &detach) == 0)
+        pthread_attr_setdetachstate(to, detach);
+    int inherit = PTHREAD_INHERIT_SCHED;
+    if (pthread_attr_getinheritsched(from, &inherit) == 0)
+        pthread_attr_setinheritsched(to, inherit);
+    int policy = SCHED_OTHER;
+    if (pthread_attr_getschedpolicy(from, &policy) == 0)
+        pthread_attr_setschedpolicy(to, policy);
+    sched_param param{};
+    if (pthread_attr_getschedparam(from, &param) == 0)
+        pthread_attr_setschedparam(to, &param);
+}
 
 uint64_t newThreadCores() {
     const uint64_t cores = ps4_new_thread_cores;
@@ -2137,6 +2236,8 @@ extern "C" {
 __attribute__((noinline, disable_tail_calls)) void* ps4_thread_entry(void* raw) {
     const ThreadStart start = *static_cast<ThreadStart*>(raw);
     free(raw);
+    if (start.stack)
+        pthread_setspecific(g_stackKey, start.stack);   // (its end hands the stack back: stackEnded)
     ps4k_scePthreadSetaffinity(ps4k_scePthreadSelf(), newThreadCores());
     if (ps4_new_thread_priority)
         ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), ps4_new_thread_priority);
@@ -2158,13 +2259,19 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (
     size_t stack = 0;
     if (attr) {
         pthread_attr_getstacksize(attr, &stack);
-        if (stack < g_minThreadStack)
+        if (g_defaultThreadStack && stack == systemDefaultThreadStack() && stack != g_defaultThreadStack)
+            pthread_attr_setstacksize(const_cast<pthread_attr_t*>(attr),
+                                      g_defaultThreadStack > g_minThreadStack ? g_defaultThreadStack : g_minThreadStack);
+        else if (stack < g_minThreadStack)
             pthread_attr_setstacksize(const_cast<pthread_attr_t*>(attr), g_minThreadStack);
     } else if (pthread_attr_init(&local) == 0) {
         ownAttr = true;
         pthread_attr_getstacksize(&local, &stack);
-        if (stack < g_minThreadStack)
-            pthread_attr_setstacksize(&local, g_minThreadStack);
+        size_t want = g_defaultThreadStack ? g_defaultThreadStack : stack;
+        if (want < g_minThreadStack)
+            want = g_minThreadStack;
+        if (want != stack)
+            pthread_attr_setstacksize(&local, want);
         attr = &local;
     }
     static std::atomic<bool> s_logged{false};
@@ -2178,15 +2285,80 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (
                  g_minThreadStack / 1024);
         ps4_boot_trace(line);
     }
-    int result;
+    int result = -1;
     auto* wrapped = static_cast<ThreadStart*>(malloc(sizeof(ThreadStart)));
-    if (!wrapped) {
-        result = __real_pthread_create(thread, attr, start, arg);
-    } else {
-        *wrapped = {start, arg};
-        result = __real_pthread_create(thread, attr, ps4_thread_entry, wrapped);
-        if (result != 0)
-            free(wrapped);
+    // the stack from the heap, when asked: the size the code above settled on, a guard page under it
+    // (not when the caller gave a stack of its own)
+    void* givenStack = nullptr;
+    size_t givenSize = 0;
+    const bool callerStack = attr && pthread_attr_getstack(attr, &givenStack, &givenSize) == 0 && givenStack;
+    if (wrapped && g_stacksFromHeap && !callerStack) {
+        int state = 0;
+        if (g_stackKeyState.compare_exchange_strong(state, 1)) {
+            pthread_key_create(&g_stackKey, stackEnded);
+            g_stackKeyState.store(2, std::memory_order_release);
+        }
+        while (g_stackKeyState.load(std::memory_order_acquire) != 2)
+            sched_yield();
+        freeEndedStacks();
+        size_t size = 0;
+        if (attr)
+            pthread_attr_getstacksize(attr, &size);
+        if (size < g_minThreadStack)
+            size = g_minThreadStack;
+        size = (size + kStackGuard - 1) & ~(kStackGuard - 1);
+        void* block = memalign(kStackGuard, kStackGuard + size);
+        pthread_attr_t own;
+        if (block && pthread_attr_init(&own) == 0) {
+            ps4k_sceKernelMprotect(block, kStackGuard, 0);   // the guard: no access
+            copyThreadAttr(attr, &own);
+            if (pthread_attr_setstack(&own, static_cast<uint8_t*>(block) + kStackGuard, size) == 0) {
+                *wrapped = {start, arg, block};
+                result = __real_pthread_create(thread, &own, ps4_thread_entry, wrapped);
+            }
+            pthread_attr_destroy(&own);
+            if (result != 0) {
+                ps4k_sceKernelMprotect(block, kStackGuard, 3);
+                free(block);
+                block = nullptr;
+            }
+        } else if (block) {
+            free(block);
+        }
+        if (result != 0 && ps4_boot_trace) {
+            static std::atomic<unsigned> s_heapFailures{0};
+            if (s_heapFailures.fetch_add(1) < 5) {
+                char line[128];
+                snprintf(line, sizeof(line), "threads: a %zu KiB stack from the heap did not work (%d): the system's", size / 1024, result);
+                ps4_boot_trace(line);
+            }
+        }
+    }
+    if (result != 0) {
+        if (!wrapped) {
+            result = __real_pthread_create(thread, attr, start, arg);
+        } else {
+            *wrapped = {start, arg, nullptr};
+            result = __real_pthread_create(thread, attr, ps4_thread_entry, wrapped);
+            if (result != 0)
+                free(wrapped);
+        }
+    }
+    // A thread the system would not start: why, in the boot trace (Wisp v00.06's web process died on
+    // one, its garbage collector's helper, with nothing said: the flexible memory pool its stack comes
+    // from had run dry)
+    if (result != 0 && ps4_boot_trace) {
+        static std::atomic<unsigned> s_failures{0};
+        if (s_failures.fetch_add(1) < 20) {
+            size_t want = 0, available = 0;
+            if (attr)
+                pthread_attr_getstacksize(attr, &want);
+            ps4k_sceKernelAvailableFlexibleMemorySize(&available);
+            char line[192];
+            snprintf(line, sizeof(line), "threads: pthread_create failed (%d: %s), stack %zu KiB, flexible memory available %zu MiB",
+                     result, strerror(result), want / 1024, available / MB);
+            ps4_boot_trace(line);
+        }
     }
     if (ownAttr)
         pthread_attr_destroy(&local);
@@ -2195,6 +2367,8 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (
 
 void ps4_kit_set_new_thread_cores(uint64_t mask) { ps4_new_thread_cores = mask & 0x7F; }
 void ps4_kit_set_min_thread_stack(size_t bytes) { g_minThreadStack = bytes; }
+void ps4_kit_set_default_thread_stack(size_t bytes) { g_defaultThreadStack = bytes; }
+void ps4_kit_set_thread_stacks_from_heap(int on) { g_stacksFromHeap = on != 0; }
 void ps4_kit_set_boost_priority(int priority) { g_boostPriority = clampInt(priority, 256, 767); }
 void ps4_kit_set_new_thread_priority(int priority) { ps4_new_thread_priority = priority ? clampInt(priority, 256, 767) : 0; }
 void ps4_kit_set_thread_priority(int priority) { ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), clampInt(priority, 256, 767)); }
@@ -2453,7 +2627,16 @@ int __cxa_thread_atexit_impl(void (*dtor)(void*), void* obj, void* /*dso_symbol*
 extern "C" {
 int sceSystemServiceLoadExec(const char* path, char* const argv[]);
 
+// A local process of the app (sceSystemServiceAddLocalProcess) ends on its own: asking the shell to
+// close would close the whole app under the other processes (Wisp's web and network processes).
+static int g_exitEndsProcessOnly = 0;
+void ps4_kit_set_exit_ends_process_only(int on) { g_exitEndsProcessOnly = on; }
+
 __attribute__((noreturn)) void ps4_kit_exit(int status) {
+    if (g_exitEndsProcessOnly) {
+        fflush(nullptr);
+        _exit(status);  // libkernel's: this process only, no teardown
+    }
     if (ps4_boot_trace) {
         char line[64];
         snprintf(line, sizeof line, "exit(%d): asking the shell to close the app", status);

@@ -53,8 +53,13 @@ _sceLibcParam:
     .quad _sceLibcMallocReplaceForTls       // + 0x60
     .zero 0x90 - 0x68
 
+    // SceKernelMemParam: size, then pointers to extendedPageTable, flexibleMemorySize, extendedMemory1,
+    // extendedGpuPageTable, extendedMemory2. All null here: the kernel's default split of the app's memory
+    // (448 MiB of flexible memory for the app's processes, the rest direct). Weak: an app may define its
+    // own _sceKernelMemParam (Wisp asks for more flexible memory: app/src/ui/main.cpp).
     .section .data.rel.ro._sceKernelMemParam, "aw", @progbits
     .p2align 3
+    .weak _sceKernelMemParam                // (weak is global too)
 _sceKernelMemParam:
     .quad 0x30
     .zero 0x28

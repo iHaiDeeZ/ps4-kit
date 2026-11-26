@@ -23,12 +23,14 @@
 // links, and the kernel walks ".." only through folders that exist (SSBU v00.25's saves went to
 // "dump/modules/../../save" and were lost on consoles without dump/modules).
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
@@ -37,6 +39,7 @@
 #include <limits.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -99,6 +102,90 @@ Dirs& dirs() {
     return s_dirs;
 }
 
+// Windows-path mode (ps4_kit_set_windows_paths, off by default): '\' is a separator, a drive
+// letter is dropped, and names below the folded root are matched in lower case (the data there is
+// stored in lower case). Set once at startup, before other threads open files.
+std::atomic<bool> s_winPaths{false};
+std::string s_winRoot;  // tidy absolute path, or empty: separators only
+
+// '\' -> '/', "X:" dropped; returns path itself when there is nothing to change.
+const char* winSeparators(const char* path, std::string& keep) {
+    const bool drive = ((path[0] | 0x20) >= 'a' && (path[0] | 0x20) <= 'z' && path[1] == ':');
+    if (!drive && !strchr(path, '\\'))
+        return path;
+    keep.assign(drive ? path + 2 : path);
+    for (char& c : keep)
+        if (c == '\\')
+            c = '/';
+    return keep.c_str();
+}
+
+// `name` as `dir` spells it, ignoring case; false when dir holds no such name.
+bool caseMatch(const std::string& dir, std::string& name) {
+    // (no O_DIRECTORY: the C library's header has Linux's value; a directory opens read-only anyway)
+    const int fd = __real_open(dir.empty() ? "/" : dir.c_str(), O_RDONLY);
+    if (fd < 0)
+        return false;
+    alignas(8) char buffer[4096];
+    bool found = false;
+    while (!found) {
+        const int n = getdents(fd, reinterpret_cast<struct dirent*>(buffer), sizeof(buffer));
+        if (n <= 0)
+            break;
+        for (int off = 0; off < n;) {
+            const auto* e = reinterpret_cast<const struct dirent*>(buffer + off);
+            if (e->d_reclen == 0)
+                break;
+            if (e->d_namlen == name.size() && strncasecmp(e->d_name, name.c_str(), name.size()) == 0) {
+                name.assign(e->d_name, e->d_namlen);
+                found = true;
+                break;
+            }
+            off += e->d_reclen;
+        }
+    }
+    __real_close(fd);
+    return found;
+}
+
+// Windows matches names in any case. A tidy absolute path at or below the folded root: the root
+// as it is spelled, the rest in lower case (the data there is stored so; Blur's file paths come
+// lower-cased whole, root included: "/data/blur/game/cache/root.pak", v00.07's missing paks).
+// Elsewhere (a folder the program made with its own spelling, a save folder) a path that doesn't
+// exist as spelled is matched a name at a time, ignoring case, against what each folder holds;
+// the first name not found and the rest stay as given (something about to be created).
+void winFold(std::string& full) {
+    const size_t n = s_winRoot.size();
+    if (n && full.size() >= n && strncasecmp(full.c_str(), s_winRoot.c_str(), n) == 0 &&
+        (full.size() == n || full[n] == '/')) {
+        full.replace(0, n, s_winRoot);
+        for (size_t i = n; i < full.size(); i++)
+            if (full[i] >= 'A' && full[i] <= 'Z')
+                full[i] = static_cast<char>(full[i] + 32);
+        return;
+    }
+    struct stat st;
+    if (full.size() < 2 || full[0] != '/' || ps4_netfs_is_path(full.c_str()) || __real_stat(full.c_str(), &st) == 0)
+        return;
+    std::string out;
+    size_t pos = 1;
+    while (pos <= full.size()) {
+        const size_t next = std::min(full.find('/', pos), full.size());
+        std::string name = full.substr(pos, next - pos);
+        std::string candidate = out + "/" + name;
+        if (__real_stat(candidate.c_str(), &st) != 0) {
+            if (!caseMatch(out, name)) {
+                out = candidate + full.substr(next);
+                break;
+            }
+            candidate = out + "/" + name;
+        }
+        out = candidate;
+        pos = next + 1;
+    }
+    full = out;
+}
+
 constinit std::atomic<int> s_count{0};
 
 void remember(int fd, const std::string& path) {
@@ -146,7 +233,7 @@ void traceBadDescriptor(int dirfd, const char* path) {
 
 // The path a name relative to dirfd stands for; false (with errno) when dirfd isn't a directory
 // openat opened.
-bool resolve(int dirfd, const char* path, std::string& out) {
+bool resolveRaw(int dirfd, const char* path, std::string& out) {
     if (!path) {
         errno = EFAULT;
         return false;
@@ -191,6 +278,17 @@ bool resolve(int dirfd, const char* path, std::string& out) {
     return false;
 }
 
+// resolveRaw with the Windows-path mode applied when it is on.
+bool resolve(int dirfd, const char* path, std::string& out) {
+    if (!s_winPaths.load(std::memory_order_relaxed) || !path)
+        return resolveRaw(dirfd, path, out);
+    std::string keep;
+    if (!resolveRaw(dirfd, winSeparators(path, keep), out))
+        return false;
+    winFold(out);
+    return true;
+}
+
 // The path to hand the kernel: as it is when it's absolute and tidy (nearly every call: no copy),
 // else made so in keep. nullptr (with errno) for a NULL path; "" stays "" (the kernel's ENOENT).
 const char* kernelPath(const char* path, std::string& keep) {
@@ -198,7 +296,8 @@ const char* kernelPath(const char* path, std::string& keep) {
         errno = EFAULT;
         return nullptr;
     }
-    if (!*path || (path[0] == '/' && !strstr(path, "/.") && !strstr(path, "//")))
+    if (!*path || (!s_winPaths.load(std::memory_order_relaxed) && path[0] == '/' && !strstr(path, "/.") &&
+                   !strstr(path, "//")))
         return path;
     resolve(AT_FDCWD, path, keep);  // (can't fail for AT_FDCWD)
     return keep.c_str();
@@ -239,6 +338,19 @@ int statfsInto(int fd, struct statvfs* out) {
 }
 
 }  // namespace
+
+// Windows-path mode (see the top of the anonymous namespace): root NULL or "" = separators and
+// drive letters only.
+extern "C" void ps4_kit_set_windows_paths(const char* root) {
+    std::string r;
+    if (root && *root) {
+        resolveRaw(AT_FDCWD, root, r);
+        if (r == "/")
+            r.clear();
+    }
+    s_winRoot = r;
+    s_winPaths.store(true, std::memory_order_release);
+}
 
 extern "C" int ps4_kit_tidy_path(const char* path, char* out, size_t size) {
     std::string full;

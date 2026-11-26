@@ -463,33 +463,41 @@ bool dumpCode() {
     bool wrote = false;
     if (g_hot_chunk_count > 0) {
         const int fd = createDataFile("jitcode.bin");
-        if (fd >= 0) {
-            static uint8_t buffer[0x10000];
+        // (the copies' buffers come from the heap while a dump runs: static ones were 1.1 MiB of every
+        // app's image, which on the PS4 comes out of the flexible memory pool; Wisp, v00.07)
+        constexpr size_t kChunk = 0x10000;
+        auto* buffer = static_cast<uint8_t*>(fd >= 0 ? malloc(kChunk) : nullptr);
+        if (fd >= 0 && buffer) {
             for (int i = 0; i < g_hot_chunk_count; i++) {
-                if (!isReadable(g_hot_chunks[i], sizeof(buffer)))
+                if (!isReadable(g_hot_chunks[i], kChunk))
                     continue;
-                memcpy(buffer, reinterpret_cast<const void*>(g_hot_chunks[i]), sizeof(buffer));
-                const uint64_t header[2] = {g_hot_chunks[i], sizeof(buffer)};
+                memcpy(buffer, reinterpret_cast<const void*>(g_hot_chunks[i]), kChunk);
+                const uint64_t header[2] = {g_hot_chunks[i], kChunk};
                 write(fd, header, sizeof(header));
-                write(fd, buffer, sizeof(buffer));
+                write(fd, buffer, kChunk);
             }
-            close(fd);
             wrote = true;
         }
+        free(buffer);
+        if (fd >= 0)
+            close(fd);
         g_hot_chunk_count = 0;
     }
     if (ps4_profile_guest_ram && ps4_profile_guest_ram_size) {
         const int ram = createDataFile("mem1.bin");
-        if (ram >= 0) {
-            static uint8_t copy[0x100000];
-            for (uint32_t offset = 0; offset < ps4_profile_guest_ram_size; offset += sizeof(copy)) {
-                const uint32_t size = std::min<uint32_t>(sizeof(copy), ps4_profile_guest_ram_size - offset);
+        constexpr uint32_t kCopy = 0x100000;
+        auto* copy = static_cast<uint8_t*>(ram >= 0 ? malloc(kCopy) : nullptr);
+        if (ram >= 0 && copy) {
+            for (uint32_t offset = 0; offset < ps4_profile_guest_ram_size; offset += kCopy) {
+                const uint32_t size = std::min<uint32_t>(kCopy, ps4_profile_guest_ram_size - offset);
                 memcpy(copy, static_cast<const uint8_t*>(ps4_profile_guest_ram) + offset, size);
                 write(ram, copy, size);
             }
-            close(ram);
             wrote = true;
         }
+        free(copy);
+        if (ram >= 0)
+            close(ram);
     }
     // the busiest guest functions with their guest and host code (the port's ps4_jit_dump_function)
     if (ps4_jit_dump_function && g_hot_function_count > 0) {

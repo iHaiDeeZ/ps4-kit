@@ -169,6 +169,13 @@ extern uint64_t ps4_new_thread_cores;
 void ps4_kit_set_new_thread_cores(uint64_t mask);
 // Every new thread gets at least this much stack (default 2 MiB).
 void ps4_kit_set_min_thread_stack(size_t bytes);
+// A new thread whose stack size was never set (no attributes, or attributes at the system's default)
+// gets this much instead of the system's default, the minimum still applying (default 0: the
+// system's; the app's main process gives 2 MiB, a local process 64 KiB).
+void ps4_kit_set_default_thread_stack(size_t bytes);
+// New threads' stacks from the kit's heap (direct memory) instead of the system's, which come out of
+// the flexible memory pool the app's processes share; a guard page under each (default off)
+void ps4_kit_set_thread_stacks_from_heap(int on);
 // Raises the calling thread above the default priority (256 highest .. 767 lowest, 700 default):
 // for threads that never spin on another thread's locks (GPU submission, emulated CPUs).
 void ps4_boost_thread(void);
@@ -205,6 +212,10 @@ unsigned ps4_kit_cpu_mhz(void);
 // process teardown, which crashed with the GPU and VideoOut still live. exit() and a return from
 // main come here too (--wrap=exit).
 __attribute__((noreturn)) void ps4_kit_exit(int status);
+// 1: exit() (and a return from main) ends only this process, with libkernel's _exit and no
+// teardown. For a local process of the app (sceSystemServiceAddLocalProcess), whose exit must not
+// close the app under the others. Default 0.
+void ps4_kit_set_exit_ends_process_only(int on);
 
 // --- Hooks the runtime calls (weak: each is optional) ------------------------------------------
 //
@@ -212,6 +223,12 @@ __attribute__((noreturn)) void ps4_kit_exit(int status);
 // ps4_install_signal_stack()     ps4_crashlog.cpp: at the start of every new thread
 // ps4_watch_thread(name)         ps4_sampler.cpp: at the start of every new thread, "(unnamed)"
 // ps4_profile_thread_begin()     an app profiler: at the start of every new thread
+
+// Windows-path mode for ports of Windows code (off by default): every path the C library hands
+// the kernel reads '\' as '/' and drops a drive letter ("C:"), and the part below `root` is
+// taken in lower case (store the data there in lower case). NULL/"" root: separators only.
+// Call once at startup, before other threads open files.
+void ps4_kit_set_windows_paths(const char* root);
 
 #ifdef __cplusplus
 }

@@ -361,7 +361,7 @@ void releaseSignalStack(void* value) {
 // ---------------------------------------------------------------------------------------------
 // The crash handler
 
-constexpr int kSigIll = 4, kSigAbrt = 6, kSigFpe = 8, kSigBus = 10, kSigSegv = 11;
+constexpr int kSigIll = 4, kSigTrap = 5, kSigAbrt = 6, kSigFpe = 8, kSigBus = 10, kSigSegv = 11;
 constexpr int kSaSiginfo = 0x40, kSaOnstack = 0x1;
 constexpr const char* kRegNames[] = {"rdi", "rsi", "rdx", "rcx", "r8",  "r9",  "rax", "rbx",
                                      "rbp", "r10", "r11", "r12", "r13", "r14", "r15"};
@@ -458,14 +458,41 @@ void crashHandler(int sig, siginfo_t* info, void* context) {
         // Return addresses only (a call just before them): the full list of code-looking values
         // was mostly stale addresses and pointers into .rodata.
         writeAll(fd, "\ncode addresses on the stack (elf):\n");
+        // A thread that ran out of stack has rsp on its guard page: the scan starts at the first
+        // mapped page above it (Blur v00.02: the report had no addresses at all).
+        uintptr_t scanFrom = rsp & ~7ull;
+        const bool overflow = address < rsp && rsp - address < 0x10000;
+        if (overflow && !readable(reinterpret_cast<const uint64_t*>(scanFrom)))
+            scanFrom = (scanFrom + 0xfff) & ~uintptr_t(0xfff);
         int found = 0;
-        scanStack(reinterpret_cast<const uint64_t*>(rsp & ~7ull), 2048, [&](int i, uint64_t value) {
+        scanStack(reinterpret_cast<const uint64_t*>(scanFrom), 2048, [&](int i, uint64_t value) {
             if (isReturnAddress(value)) {
-                writeFormat(fd, "  [rsp+0x%x] 0x%llx\n", i * 8, static_cast<unsigned long long>(toElf(value)));
+                writeFormat(fd, "  [rsp+0x%llx] 0x%llx\n", static_cast<unsigned long long>(scanFrom - rsp + i * 8),
+                            static_cast<unsigned long long>(toElf(value)));
                 found++;
             }
             return found < 48;
         });
+        if (overflow) {
+            // the outermost frames (what started the recursion): the last return addresses before
+            // the top of the stack
+            constexpr int kKeep = 32;
+            uint64_t last[kKeep];
+            uint64_t where[kKeep];
+            int count = 0;
+            scanStack(reinterpret_cast<const uint64_t*>(scanFrom), 4 << 20, [&](int i, uint64_t value) {
+                if (isReturnAddress(value)) {
+                    last[count % kKeep] = value;
+                    where[count % kKeep] = scanFrom - rsp + i * 8;
+                    count++;
+                }
+                return true;
+            });
+            writeFormat(fd, "\noutermost code addresses (%d found in all):\n", count);
+            for (int k = count > kKeep ? count - kKeep : 0; k < count; k++)
+                writeFormat(fd, "  [rsp+0x%llx] 0x%llx\n", static_cast<unsigned long long>(where[k % kKeep]),
+                            static_cast<unsigned long long>(toElf(last[k % kKeep])));
+        }
         if (ownFile)
             rawClose(fd);
     }
@@ -536,7 +563,10 @@ __attribute__((constructor(101))) void earlyInit() {
         fcntl(g_probePipe[1], F_SETFL, O_NONBLOCK);
     }
     ps4_install_signal_stack();
-    const int signals[] = {kSigIll, kSigAbrt, kSigFpe, kSigBus, kSigSegv};
+    // SIGTRAP too: an int3 is how GLib's g_error and fatal criticals end a process, and WebKit's
+    // CRASH_WITH_INFO; uncaught, the PS4 took it for an app crash and closed the whole app, local
+    // processes and all, with no crash.log (OrbisWeb v00.36: GStreamer's clock in the web process)
+    const int signals[] = {kSigIll, kSigTrap, kSigAbrt, kSigFpe, kSigBus, kSigSegv};
     for (int sig : signals)
         setHandler(sig, crashHandler, kSaSiginfo | kSaOnstack);
 }
