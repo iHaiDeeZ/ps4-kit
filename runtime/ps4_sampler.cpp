@@ -66,6 +66,9 @@ PS4_WEAK void ps4_hang_guest_threads(int fd);  // the emulator's (Crema)
 PS4_WEAK void ps4_heap_private_arena(const char* name);  // the runtime's
 
 extern "C" int pthread_getthreadid_np(void);  // libkernel (FreeBSD libthr)
+extern "C" void* ps4sm_scePthreadSelf(void) __asm__("scePthreadSelf");
+extern "C" int ps4sm_scePthreadSetprio(void* thread, int prio) __asm__("scePthreadSetprio");
+extern "C" int ps4sm_scePthreadGetprio(void* thread, int* prio) __asm__("scePthreadGetprio");
 // How deep a thread is in the heap's functions and in the one stdio lock (ps4_runtime.cpp, ps4_stdio.cpp):
 // thread-local, read by the dump signal's handler on the thread itself.
 extern "C" int ps4_heap_depth(void);
@@ -671,6 +674,15 @@ std::atomic<uint64_t> g_watched_cpu_ns[kMaxWatched];
 // game's own threads started; the busy report also signals every watched thread, which must never
 // reach one that is gone. The generation tells the report a slot has a new thread (rpcs3).
 std::atomic<uint32_t> g_watched_gen[kMaxWatched];
+// Held while a slot's thread is read and used from another thread (ps4_watched_set_priority) and while
+// the slot is let go at the thread's end: a thread can't end, and its pthread be freed, in between.
+std::atomic<int> g_watched_hold[kMaxWatched];
+void* g_watched_kthread[kMaxWatched];  // its scePthreadSelf, for scePthreadSetprio
+void holdSlot(int i) {
+    while (g_watched_hold[i].exchange(1, std::memory_order_acquire))
+        sched_yield();
+}
+void releaseSlot(int i) { g_watched_hold[i].store(0, std::memory_order_release); }
 pthread_key_t g_unwatch_key;
 std::atomic<int> g_unwatch_key_state{0};  // 0 none, 1 creating, 2 ready
 
@@ -693,8 +705,11 @@ void unwatchThread(void* value) {
     if (i < 0 || i >= kMaxWatched)
         return;
     g_watched_cpu_ns[i].store(0, std::memory_order_relaxed);
+    holdSlot(i);
     g_watched_gen[i].fetch_add(1, std::memory_order_release);
     g_watched[i].thread.store(pthread_t{}, std::memory_order_release);
+    g_watched_kthread[i] = nullptr;
+    releaseSlot(i);
 }
 
 void setUnwatchOnExit(int index) {
@@ -825,7 +840,54 @@ extern "C" void ps4_watch_thread(const char* name) {
     // Where a thread is stuck lies deeper than this anyway.
     g_watched[index].stack_limit = reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) + 16;
     g_watched[index].tid = pthread_getthreadid_np();
+    g_watched_kthread[index] = ps4sm_scePthreadSelf();
     g_watched[index].thread.store(self);
+}
+
+extern "C" int ps4_watched_set_priority(int tid, int priority, int* old_priority, int only_raise) {
+    if (old_priority)
+        *old_priority = -1;
+    const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
+    for (int i = 0; i < count; i++) {
+        if (g_watched[i].tid != tid || g_watched[i].thread.load(std::memory_order_acquire) == pthread_t{})
+            continue;
+        holdSlot(i);
+        int result = -1;
+        void* const k = g_watched_kthread[i];
+        if (g_watched[i].tid == tid && g_watched[i].thread.load(std::memory_order_acquire) != pthread_t{} && k) {
+            int old = -1;
+            ps4sm_scePthreadGetprio(k, &old);
+            if (old_priority)
+                *old_priority = old;
+            if (only_raise && old > 0 && old <= priority)
+                result = 1;
+            else
+                result = ps4sm_scePthreadSetprio(k, priority) == 0 ? 0 : -1;
+        }
+        releaseSlot(i);
+        return result;
+    }
+    return -1;
+}
+
+extern "C" int ps4_watched_name(int tid, char* out, size_t size) {
+    if (!out || !size)
+        return -1;
+    out[0] = 0;
+    const int count = std::min(g_watched_count.load(std::memory_order_acquire), kMaxWatched);
+    for (int i = 0; i < count; i++)
+        if (g_watched[i].tid == tid && g_watched[i].thread.load(std::memory_order_acquire) != pthread_t{}) {
+            char name[sizeof(g_watched[i].name)];
+            memcpy(name, g_watched[i].name, sizeof(name));
+            name[sizeof(name) - 1] = 0;
+            size_t n = strlen(name);
+            if (n >= size)
+                n = size - 1;
+            memcpy(out, name, n);
+            out[n] = 0;
+            return 0;
+        }
+    return -1;
 }
 
 extern "C" void ps4_diag_set_thread_dumps(int on) { g_thread_dumps.store(on != 0); }

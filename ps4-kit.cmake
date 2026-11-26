@@ -24,6 +24,7 @@ set(PS4_KIT_RUNTIME_SOURCES
     ${PS4_KIT_DIR}/runtime/ps4_modules.cpp
     ${PS4_KIT_DIR}/runtime/ps4_crashlog.cpp
     ${PS4_KIT_DIR}/runtime/ps4_sampler.cpp
+    ${PS4_KIT_DIR}/runtime/ps4_kstate.c
     ${PS4_KIT_DIR}/runtime/ps4_profile.cpp
     ${PS4_KIT_DIR}/runtime/ps4_string.c
     ${PS4_KIT_DIR}/runtime/ps4_random.c

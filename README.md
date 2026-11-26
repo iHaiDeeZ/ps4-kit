@@ -13,7 +13,7 @@ Tekken Tag 2, Etterna, Godot, Space Cadet Pinball) build with it; the older ones
 |---|---|
 | `ps4-kit.cmake` | include from a project: `ps4_kit_app(target)`, `ps4_kit_link_mesa(target)`, `ps4_kit_link_vkd3d(target)` |
 | `toolchain/` | clang 21 + libc++ 21 toolchain file, `env.sh`, libc header overlay, sysroot/libc++ build scripts |
-| `runtime/` | heap (dlmalloc, blocking locks, per-thread arenas, overflow heaps), libc fixes, stdio lock, file layer (`*at`, cwd, path tidying), DNS, SMB/NFS under `/net`, crash log, sampler, profiler. API: `ps4_kit.h`, `ps4_kit_diag.h`, `ps4_kit_io.h` |
+| `runtime/` | heap (dlmalloc, blocking locks, per-thread arenas, overflow heaps), libc fixes, stdio lock, file layer (`*at`, cwd, path tidying), DNS, SMB/NFS under `/net`, crash log, sampler, profiler, the kernel's view of the threads and the starvation guard (`ps4_kstate.c`). API: `ps4_kit.h`, `ps4_kit_diag.h`, `ps4_kit_io.h` |
 | `gpu/` | `build-mesa.sh` + `mesa-patches/` (32 PS4 patches on Mesa 26.0.8), `ps4_vk_wsi.*` (Vulkan swapchain on VideoOut), `build-vkd3d.sh` + `ps4_d3d12.*` (Direct3D 12 through vkd3d, DXGI swap chain on VideoOut), `ps4_d3dcompile.c` (D3DCompile with Microsoft's compiler's bytecode: a pack, the console's cache or a PC helper) |
 | `scripts/` | `make-pkg.sh`, `upload.sh`, `seed-build-tree.sh`, `d3dcompile-helper.py` (d3dcompiler_47 for a console's D3DCompile, and the pack), crash log and profile tools |
 | `samples/kit-test/` | the kit on the console, measured; also the template for a new port |
@@ -57,7 +57,15 @@ every diagnostic has an off switch, the profilers start off.
   printing thread's stack, so two threads printing at once wrote each other's stacks (TTT2 v00.07
   crashed with ASCII in a saved register). `runtime/ps4_stdio.cpp` wraps every stdio output call in
   one recursive lock; a port must not take these wraps out or print through `*_unlocked` calls from
-  several threads.
+  several threads. musl's `snprintf` family prints through `vfprintf` into a FILE on the caller's stack,
+  and the wrap reaches that call too: such FILEs take no lock (before, every `snprintf` queued on it, and
+  a watchdog's formatting waited behind a starved holder).
+- The PS4 schedules strictly by priority (256 highest .. 767 lowest, 700 default): threads of one priority
+  get no turns - a busy thread keeps its core until it blocks - and a starved thread is never raised.
+  Busy waits written for Windows (quantum ends, starvation boost) can hold every core while the thread
+  they wait for stands ready behind them. `ps4_kit_start_starvation_guard` reads the kernel's view of the
+  threads every period and raises one that stood ready with no core for long; `ps4_kstate_report` writes
+  that view (running, ready, asleep in what) into a freeze report without signals, stdio or the heap.
 - A `--wrap` of a function nothing else in the program calls leaves `__real_<name>` as an import, and
   create-fself refuses it (TTT2: vprintf, putc, putchar, perror). Wraps of libc functions the app may
   not use are also linked with `--undefined=<name>`, which pulls the libc member in.

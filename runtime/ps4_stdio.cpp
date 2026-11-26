@@ -12,6 +12,7 @@
 // with vprintf, putc, putchar and perror). Pulling the libc members in costs a few hundred bytes.
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include <pthread.h>
@@ -61,7 +62,22 @@ size_t __real_fwrite(const void* p, size_t size, size_t n, FILE* f);
 int __real_fflush(FILE* f);
 void __real_perror(const char* s);
 
+// musl's snprintf, vsnprintf, sprintf, vasprintf and dprintf print through vfprintf into a FILE of their
+// own on the caller's stack (the wrap reaches libc's own call: GoW Ascension's v00.05 vsnprintf called
+// __wrap_vfprintf). Such a FILE is the calling thread's alone, so it takes no lock: with it, every
+// snprintf in the program queued on this one lock, and a thread that only formats - a watchdog, a
+// thread dump - waited behind whichever thread held the lock, starved or stuck (WinePS4 v00.63's dump
+// stopped there; GoW v00.05's watchdog never wrote its report). stdout, stderr and fopen's FILEs live in
+// the C library's data or on the heap, never in the caller's frame.
+static inline bool stackFile(const FILE* f) {
+    char here;
+    const uintptr_t at = reinterpret_cast<uintptr_t>(&here), p = reinterpret_cast<uintptr_t>(f);
+    return p > at && p - at < 64 * 1024;
+}
+
 int __wrap_vfprintf(FILE* f, const char* fmt, va_list ap) {
+    if (stackFile(f))
+        return __real_vfprintf(f, fmt, ap);
     Hold h;
     return __real_vfprintf(f, fmt, ap);
 }

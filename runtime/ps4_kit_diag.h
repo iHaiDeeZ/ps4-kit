@@ -117,6 +117,54 @@ void ps4_dump_thread_stacks(const char* path, const char* reason);
 // Thread dumps on/off (default on): off, ps4_dump_thread_stacks writes only its heading.
 void ps4_diag_set_thread_dumps(int on);
 int ps4_diag_thread_dumps_enabled(void);
+// The watched thread with kernel thread id `tid`: its priority set (256 highest .. 767 lowest; only_raise:
+// left alone unless that raises it), the one it had in *old_priority; 0 done, 1 left alone, -1 not a
+// watched thread. Safe against the thread ending meanwhile (its slot is held).
+int ps4_watched_set_priority(int tid, int priority, int* old_priority, int only_raise);
+// The name the watched thread with kernel thread id `tid` gave ps4_watch_thread: 0, or -1 not watched.
+int ps4_watched_name(int tid, char* out, size_t size);
+
+// ---------------------------------------------------------------------------------------------
+// The kernel's view of the app's threads (ps4_kstate.c): what each is doing as the kernel has it -
+// running on which core, ready for one, asleep in what, blocked on which kernel lock - its CPU time
+// and priority, read with sysctl kern.proc.all: no signal, no stdio, no heap, so a frozen app still
+// gets it. And the starvation guard, which raises threads that stand ready with no core for long.
+typedef struct {
+    int tid;
+    char name[17];                  // the kernel's name for it (scePthreadRename, ps4_kit_name_thread)
+    unsigned char stat;             // 2 running or ready, 3 asleep, 7 on a kernel lock (FreeBSD's states)
+    unsigned char oncpu;            // the core it runs on; 0xff: none (ready, or not running)
+    unsigned char lastcpu;          // the core it ran on last
+    unsigned char on_lock;          // blocked on a kernel lock (lockname)
+    char wmesg[9];                  // what it sleeps in: umtxn (a mutex), ucond, nanslp, sbwait, ...
+    char lockname[9];
+    unsigned int slptime;           // seconds asleep
+    unsigned long long runtime_us;  // its CPU time, as of its last switch
+    int priority;                   // 256..767 (decoded with the calibration), -1 not known
+    unsigned short pri_raw[4];      // the record's four priority fields
+} ps4_kstate_thread_t;
+// Once, from a thread that gives its own name (its record checks the layout; the name is put back).
+// 0 ready, -1 no kernel view. The calibration line (layout, priority fields) for the app's log:
+int ps4_kstate_init(const char* own_name);
+const char* ps4_kstate_calibration(void);
+// This process's threads (at most max): how many, -1 no view.
+int ps4_kstate_read(ps4_kstate_thread_t* out, int max);
+// Two reads interval_ms apart into fd (write(), no stdio): each thread's state before and after, its
+// priority and CPU time, STARVED where it stood ready with no core and no CPU time in between.
+void ps4_kstate_report(int fd, const char* title, int interval_ms);
+// The starvation guard: a thread at priority 256 that reads the kernel view every period_ms; a
+// thread of the app that stood ready with no core and no CPU time for starve_ms is raised to
+// boost_priority until the next pass (the PS4 has no time slices among threads of one priority nor a
+// starvation boost; Windows has both). Its lines go to log_fd with write().
+void ps4_kit_start_starvation_guard(int period_ms, int starve_ms, int boost_priority, int log_fd);
+void ps4_guard_set_enabled(int on);
+// "cores (N looks): name 97%, name 85%, ...; starved and raised N (name xN, ...); look N us (max N)":
+// the share of the guard's looks that found each thread on a core since the previous call (the top
+// `top`), and the threads it raised.
+void ps4_guard_report(char* out, size_t size, int top);
+// Names the calling thread for the kernel (16 characters: the kernel view, the guard) and the kit's
+// thread watch (hang dumps).
+void ps4_kit_name_thread(const char* name);
 
 // Busy threads report their own CPU time (the PS4 refuses another thread's CPU clock): call this in
 // a thread's loop, it reads the clock at most every ~10 ms.
