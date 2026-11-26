@@ -98,7 +98,10 @@ endif ()
 #  mmap: large anonymous mmaps from the system flexible pool, keeping regular flexible memory free.
 #  clock_gettime: CLOCK_MONOTONIC from the time stamp counter instead of a system call.
 #  pthread_create: new threads on all of the app's cores, not just their creator's.
-set(PS4_KIT_WRAPS malloc free calloc realloc memalign __memalign pthread_once mmap clock_gettime
+#  malloc_usable_size: the C library's reads a heap chunk as its own ((head - 16) & ~1): 2 bytes more
+#    than dlmalloc's (footers on), so Skia's byte and 16-bit arrays (path verbs, glyph ids) wrote
+#    into the next chunk's footer and their frees were refused as invalid (Wisp v00.07).
+set(PS4_KIT_WRAPS malloc free calloc realloc memalign __memalign malloc_usable_size pthread_once mmap clock_gettime
     pthread_create)
 foreach (fn ${PS4_KIT_WRAPS})
     string(APPEND CMAKE_EXE_LINKER_FLAGS " --wrap=${fn}")
@@ -193,6 +196,15 @@ function(ps4_kit_app target)
     endforeach ()
     foreach (fn ${PS4_KIT_STDIO_WRAPS})
         target_link_options(${target} PRIVATE --wrap=${fn} --undefined=${fn})
+    endforeach ()
+    # A wrapped name the app (or libc++'s std::filesystem, operations.cpp) refers to stays an import
+    # under its plain name when no C library member defining it was loaded, and create-fself refuses
+    # the eboot unless a system module exports it ("missing module for symbol (openat)", God of War:
+    # Ascension v00.01). These are the wrapped functions only the C library defines (libkernel does
+    # not export them): --undefined loads its definitions, as for stdio. malloc_usable_size is wrapped
+    # process-wide (V8 v00.01 added it by hand).
+    foreach (fn openat fstatat unlinkat fchdir fchmodat getcwd realpath utimensat malloc_usable_size)
+        target_link_options(${target} PRIVATE --undefined=${fn})
     endforeach ()
     # The PS4 resolver and module loader (ps4_net.cpp, ps4_modules.cpp); netfs's protocol libraries
     # from the sysroot.
