@@ -88,6 +88,7 @@ int ps4k_scePthreadSetaffinity(void* thread, uint64_t mask) __asm__("scePthreadS
 int ps4k_scePthreadGetaffinity(void* thread, uint64_t* mask) __asm__("scePthreadGetaffinity");
 int ps4k_scePthreadSetprio(void* thread, int prio) __asm__("scePthreadSetprio");
 int ps4k_scePthreadGetprio(void* thread, int* prio) __asm__("scePthreadGetprio");
+int ps4k_threadId(void) __asm__("pthread_getthreadid_np");   // the kernel's id of the calling thread
 int32_t ps4k_sceKernelGetModuleList(int32_t* handles, size_t count, size_t* available)
     __asm__("sceKernelGetModuleList");
 int32_t ps4k_sceKernelGetModuleInfo(int32_t handle, void* info) __asm__("sceKernelGetModuleInfo");
@@ -2246,6 +2247,7 @@ struct LazyStack {
     std::atomic<int> busy{0};          // a fault in it being handled
     std::atomic<int> state{0};         // 1 a thread's, 2 ended (at `ended`)
     uint64_t ended = 0;
+    std::atomic<int> tid{0};           // the kernel thread on it (0: not started yet)
 };
 constexpr int kLazyStacksMax = 512;
 LazyStack g_lazyStacks[kLazyStacksMax];
@@ -2292,28 +2294,70 @@ void lazyStackEnded(void* value) {
     g_lazyStacks[index].state.store(2, std::memory_order_release);
 }
 
-// A stack of at least `size` bytes: an ended thread's (ended 3 s ago at least: the thread may still be
-// on it as it exits), else a new reservation. The slot index, or -1.
+// Whether the kernel thread `tid` is gone: thr_kill with no signal (FreeBSD's syscall 433) answers ESRCH
+// for a thread that has left the kernel's thread list, which it does only after it is off its user stack
+// for good. -1: not known (the call refused otherwise).
+int kernelThreadGone(int tid) {
+    if (tid <= 0)
+        return -1;
+    long rax = 433, rdi = tid, rsi = 0;
+    unsigned char failed;
+    __asm__ volatile("syscall\n\tsetc %1" : "+a"(rax), "=qm"(failed) : "D"(rdi), "S"(rsi) : "rcx", "r11", "memory", "cc");
+    if (!failed)
+        return 0;   // still there
+    return rax == 3 /* ESRCH */ ? 1 : -1;
+}
+
+// An ended thread's stack that may be handed out again: its thread gone (the kernel says so), or ended
+// 3 s ago when the kernel can't be asked. God of War: Ascension v00.06 starts a thread per SPURS task,
+// tens a second: with the 3 s wait alone all 512 stacks were waiting out their time, and new threads
+// fell back to 256 MiB stacks from the heap (1.5 GiB in two seconds, then the heap was full).
+bool lazyStackReusable(const LazyStack& s, uint64_t now) {
+    if (s.state.load(std::memory_order_acquire) != 2)
+        return false;
+    if (now - s.ended >= 3000)
+        return true;
+    return kernelThreadGone(s.tid.load(std::memory_order_acquire)) == 1;
+}
+
+// A stack of at least `size` bytes: an ended thread's (its thread gone: lazyStackReusable), else a new
+// reservation; with all kLazyStacksMax in use, the first one let go within 3 s. The slot index, or -1.
+std::atomic<uint32_t> g_lazyStackWaits{0};
 int lazyStackFor(size_t size) {
     size = (size + PAGE - 1) & ~(PAGE - 1);
-    std::lock_guard<std::mutex> guard(g_lazyStackLock);
+    std::unique_lock<std::mutex> guard(g_lazyStackLock);
     if (g_lazyStackKeyState.load(std::memory_order_acquire) == 0) {
         pthread_key_create(&g_lazyStackKey, lazyStackEnded);
         g_lazyStackKeyState.store(2, std::memory_order_release);
     }
-    const uint64_t now = stackClockMs();
+    for (int attempt = 0;; attempt++) {
+        const uint64_t now = stackClockMs();
+        const int count = g_lazyStackCount.load(std::memory_order_acquire);
+        int best = -1;
+        for (int i = 0; i < count; i++) {
+            const LazyStack& s = g_lazyStacks[i];
+            if (s.size >= size && (best < 0 || s.size < g_lazyStacks[best].size) && lazyStackReusable(s, now))
+                best = i;
+        }
+        if (best >= 0) {
+            g_lazyStacks[best].tid.store(0, std::memory_order_release);
+            g_lazyStacks[best].state.store(1, std::memory_order_release);
+            return best;
+        }
+        if (count < kLazyStacksMax)
+            break;
+        // every stack is a live thread's, or its thread is still leaving: wait for one (never a
+        // multi-hundred-MiB stack from the heap instead)
+        if (attempt >= 1500)
+            return -1;
+        if (attempt == 0)
+            g_lazyStackWaits.fetch_add(1, std::memory_order_relaxed);
+        guard.unlock();
+        const timespec pause = {0, 2000000};
+        nanosleep(&pause, nullptr);
+        guard.lock();
+    }
     const int count = g_lazyStackCount.load(std::memory_order_acquire);
-    int best = -1;
-    for (int i = 0; i < count; i++) {
-        const LazyStack& s = g_lazyStacks[i];
-        if (s.state.load(std::memory_order_acquire) == 2 && now - s.ended >= 3000 && s.size >= size &&
-            (best < 0 || s.size < g_lazyStacks[best].size))
-            best = i;
-    }
-    if (best >= 0) {
-        g_lazyStacks[best].state.store(1, std::memory_order_release);
-        return best;
-    }
     if (count >= kLazyStacksMax)
         return -1;
     void* base = reserveAwayFromKernel(kStackGuard + size);
@@ -2329,6 +2373,7 @@ int lazyStackFor(size_t size) {
         return -1;
     }
     s.low.store(top - initial, std::memory_order_release);
+    s.tid.store(0, std::memory_order_release);
     s.state.store(1, std::memory_order_release);
     g_lazyStackCount.store(count + 1, std::memory_order_release);   // the fault handler sees it now
     return count;
@@ -2382,8 +2427,11 @@ __attribute__((noinline, disable_tail_calls)) void* ps4_thread_entry(void* raw) 
     free(raw);
     if (start.stack)
         pthread_setspecific(g_stackKey, start.stack);   // (its end hands the stack back: stackEnded)
-    if (start.lazy)
+    if (start.lazy) {
         pthread_setspecific(g_lazyStackKey, reinterpret_cast<void*>(static_cast<intptr_t>(start.lazy)));
+        // the kernel thread on the stack: once it is gone the stack may be handed out again (lazyStackReusable)
+        g_lazyStacks[start.lazy - 1].tid.store(ps4k_threadId(), std::memory_order_release);
+    }
     ps4k_scePthreadSetaffinity(ps4k_scePthreadSelf(), newThreadCores());
     if (ps4_new_thread_priority)
         ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), ps4_new_thread_priority);
@@ -2483,6 +2531,10 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (
             pthread_attr_getstacksize(attr, &size);
         if (size < g_minThreadStack)
             size = g_minThreadStack;
+        // a stack meant to be lazily backed (hundreds of MiB reserved, a few used) that got no lazy slot: 16 MiB
+        // of heap, not the whole reservation (GoW Ascension v00.06: 256 MiB each filled the heap in two seconds)
+        if (g_lazyStackFrom && size >= g_lazyStackFrom && size > 16 * MB)
+            size = 16 * MB;
         size = (size + kStackGuard - 1) & ~(kStackGuard - 1);
         void* block = memalign(kStackGuard, kStackGuard + size);
         pthread_attr_t own;
@@ -2554,9 +2606,15 @@ void ps4_kit_set_lazy_thread_stacks(size_t from, size_t initial) {
 void ps4_kit_lazy_stack_stats(ps4_kit_lazy_stack_stats_t* out) {
     if (!out)
         return;
-    out->stacks = static_cast<uint32_t>(g_lazyStackCount.load(std::memory_order_acquire));
+    const int count = g_lazyStackCount.load(std::memory_order_acquire);
+    out->stacks = static_cast<uint32_t>(count);
     out->faults = g_lazyStackFaults.load(std::memory_order_relaxed);
     out->backed_bytes = g_lazyStackBacked.load(std::memory_order_relaxed);
+    uint32_t live = 0;
+    for (int i = 0; i < count; i++)
+        live += g_lazyStacks[i].state.load(std::memory_order_relaxed) == 1;
+    out->in_use = live;
+    out->waits = g_lazyStackWaits.load(std::memory_order_relaxed);
 }
 void ps4_kit_set_boost_priority(int priority) { g_boostPriority = clampInt(priority, 256, 767); }
 void ps4_kit_set_new_thread_priority(int priority) { ps4_new_thread_priority = priority ? clampInt(priority, 256, 767) : 0; }

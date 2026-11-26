@@ -89,13 +89,17 @@ compile() {   # <archive> <defines> <sources...>
     [ $failed = 0 ] || { echo "$lib: compile failed" >&2; exit 1; }
     for o in "${objs[@]}"; do
         for sym in $RENAME; do "llvm-objcopy-$CLANG_VER" --redefine-sym "$sym=vkd3d_utils_$sym" "$o"; done
+        for pair in ${REDIRECT:-}; do "llvm-objcopy-$CLANG_VER" --redefine-sym "$pair" "$o"; done
     done
     rm -f "$OUT/$lib"
     "$PS4_AR" rcs "$OUT/$lib" "${objs[@]}"
     echo "$lib: ${#objs[@]} objects"
 }
 
-RENAME="" compile libvkd3d.a "-DLIBVKD3D_SOURCE" \
+# vkd3d names its threads through vkd3d-common's vkd3d_set_thread_name, which (in the prebuilt shader library,
+# no pthread_setname_np configured) names nothing: libvkd3d's calls go to ps4_d3d12.c's ps4_vkd3d_set_thread_name
+# instead (the kernel's name for each thread; its fence workers at the kit's boost priority).
+RENAME="" REDIRECT="vkd3d_set_thread_name=ps4_vkd3d_set_thread_name" compile libvkd3d.a "-DLIBVKD3D_SOURCE" \
     libs/vkd3d/cache.c libs/vkd3d/command.c libs/vkd3d/device.c libs/vkd3d/resource.c libs/vkd3d/state.c \
     libs/vkd3d/utils.c libs/vkd3d/vkd3d_main.c libs/vkd3d-common/blob.c
 # (its D3D12CreateDevice loads Vulkan with dlopen, its D3DCompile is vkd3d's HLSL compiler only: renamed in

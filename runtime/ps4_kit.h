@@ -188,6 +188,8 @@ typedef struct {
     uint32_t stacks;        // reserved so far (in use and kept)
     uint32_t faults;        // faults that backed more of one
     uint64_t backed_bytes;  // direct memory behind them
+    uint32_t in_use;        // a live thread's now
+    uint32_t waits;         // thread starts that waited for one to be let go (all in use)
 } ps4_kit_lazy_stack_stats_t;
 void ps4_kit_lazy_stack_stats(ps4_kit_lazy_stack_stats_t* out);
 // Raises the calling thread above the default priority (256 highest .. 767 lowest, 700 default):

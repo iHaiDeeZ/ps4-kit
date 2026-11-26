@@ -57,6 +57,25 @@ static HRESULT signal_event(HANDLE event) {
     return fn ? (HRESULT)fn(event) : vkd3d_signal_event(event);
 }
 
+// --- vkd3d's threads ------------------------------------------------------------------------------------
+
+void ps4_kit_name_thread(const char* name);  // ps4-kit runtime (ps4_kstate.c)
+void ps4_boost_thread(void);                 // ps4-kit runtime: the kit's boost priority (650)
+
+// libvkd3d's calls to vkd3d_set_thread_name come here (build-vkd3d.sh redirects them; vkd3d-common's own names
+// nothing on the PS4): the kernel's name for the thread (the kit's kernel view, starvation guard and hang dumps).
+// Each command queue's fence worker ("vkd3d_fence") sleeps until the GPU finishes a submission, then signals the
+// D3D12 fence the app waits on: at the default priority it waited for a core behind busy threads of the same
+// priority (GoW Ascension v00.06: four SPU workers ~85% each), and every frame's GPU wait grew by that much.
+// It runs above them now, at the kit's boost priority.
+void ps4_vkd3d_set_thread_name(const char* name) {
+    if (!name)
+        return;
+    ps4_kit_name_thread(name);
+    if (!strcmp(name, "vkd3d_fence"))
+        ps4_boost_thread();
+}
+
 // --- The device -----------------------------------------------------------------------------------------
 
 HRESULT __stdcall D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL minimum_feature_level, REFIID iid,
