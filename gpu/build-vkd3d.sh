@@ -4,8 +4,9 @@
 # a DXGI swap chain on VideoOut).
 #
 #   libvkd3d.a        the D3D12 implementation (libs/vkd3d) + vkd3d-common's blob.c
-#   libvkd3d-utils.a  D3DCompile, D3DCreateBlob, D3DReflect, D3D12SerializeRootSignature, ... (its
-#                     D3D12CreateDevice renamed vkd3d_utils_D3D12CreateDevice: ps4_d3d12.c's is the one)
+#   libvkd3d-utils.a  D3DCreateBlob, D3DCompile2, D3DReflect, D3D12SerializeRootSignature, ... (its
+#                     D3D12CreateDevice and D3DCompile renamed vkd3d_utils_*: ps4_d3d12.c's device and
+#                     ps4_d3dcompile.c's D3DCompile are the ones)
 #   libvkd3d-shader.a DXBC/HLSL -> SPIR-V, prebuilt: the archive SSBU/TTT2 built from the same source
 #                     (its HLSL parsers need bison/flex output and SPIR-V headers the kit doesn't carry)
 #
@@ -97,8 +98,9 @@ compile() {   # <archive> <defines> <sources...>
 RENAME="" compile libvkd3d.a "-DLIBVKD3D_SOURCE" \
     libs/vkd3d/cache.c libs/vkd3d/command.c libs/vkd3d/device.c libs/vkd3d/resource.c libs/vkd3d/state.c \
     libs/vkd3d/utils.c libs/vkd3d/vkd3d_main.c libs/vkd3d-common/blob.c
-# (its D3D12CreateDevice loads Vulkan with dlopen: renamed in the object, ps4_d3d12.c defines the real one)
-RENAME="D3D12CreateDevice" compile libvkd3d-utils.a "-DLIBVKD3D_UTILS_SOURCE" \
+# (its D3D12CreateDevice loads Vulkan with dlopen, its D3DCompile is vkd3d's HLSL compiler only: renamed in
+# the objects; ps4_d3d12.c and ps4_d3dcompile.c define the real ones)
+RENAME="D3D12CreateDevice D3DCompile" compile libvkd3d-utils.a "-DLIBVKD3D_UTILS_SOURCE" \
     libs/vkd3d-utils/reflection.c libs/vkd3d-utils/vkd3d_utils_main.c
 cp "$SHADER_LIB" "$OUT/libvkd3d-shader.a"
 echo "-> $OUT"

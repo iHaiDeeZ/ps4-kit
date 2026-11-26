@@ -8,8 +8,10 @@
 //   IDXGISwapChain1..3     back buffers of any size and format vkd3d can wrap; Present blits the current one
 //                          into a VideoOut image (1920x1080, scaled with a linear filter, letterboxed when its
 //                          shape differs) on vkd3d's own queue and flips it at the next vblank
-//   D3DCompile, D3DCreateBlob, D3DReflect, D3D12SerializeRootSignature, ...   vkd3d-utils (vkd3d's HLSL
-//                          compiler is slow on the Jaguar: precompile shaders where a port can)
+//   D3DCompile             ps4_d3dcompile.c: Microsoft's compiler's bytecode from the package's pack, the
+//                          console's cache or a helper on a PC (scripts/d3dcompile-helper.py), vkd3d's HLSL
+//                          compiler (slow on the Jaguar, part of the language) only without them
+//   D3DCreateBlob, D3DReflect, D3D12SerializeRootSignature, ...   vkd3d-utils
 //
 // Calling conventions: vkd3d's headers declare every COM method and WINAPI function ms_abi (as on Windows);
 // include them before any header that defines WINAPI empty, or keep the two apart.
@@ -33,6 +35,24 @@ typedef struct {
 } ps4_d3d12_present_stats_t;
 // The last swap chain's counts (zeroed when none was made).
 void ps4_d3d12_present_stats(ps4_d3d12_present_stats_t* out);
+
+// D3DCompile's sources of bytecode (ps4_d3dcompile.c), before the first D3DCompile:
+//   cache_dir  the console's cache (made if missing): <key>.dxbc per shader, src/<key>.req per request that
+//              only vkd3d could compile; NULL: none
+//   pack       the package's pack (scripts/d3dcompile-helper.py pack); NULL or missing: none
+//   port       the TCP port helpers connect to (scripts/d3dcompile-helper.py serve <console address>); 0: none.
+//              The first shader that neither the pack nor the cache has waits up to 10 s for a helper.
+// Overrides: PS4_D3DCOMPILE_PORT (0: no helpers), PS4_D3DCOMPILE_WAIT_MS, PS4_D3DCOMPILE_VKD3D=0 (no vkd3d
+// compiles: a shader with no compiled copy fails).
+void ps4_d3dcompile_setup(const char* cache_dir, const char* pack, int port);
+
+typedef struct {
+    unsigned long long pack, cache;            // found compiled
+    unsigned long long helper, helper_failed;  // compiled by a helper; its compiler refused the source
+    unsigned long long vkd3d, vkd3d_failed;    // compiled by vkd3d; it could not
+    unsigned helpers;                          // helper connections now
+} ps4_d3dcompile_stats_t;
+void ps4_d3dcompile_stats(ps4_d3dcompile_stats_t* out);
 
 #ifdef __cplusplus
 }

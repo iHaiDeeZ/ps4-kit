@@ -184,8 +184,8 @@ set(PS4_VKD3D_SRC "${_ps4_vkd3d_src_default}" CACHE PATH "vkd3d source tree (its
 set(PS4_VKD3D_INCLUDE_DIRS ${PS4_KIT_DIR}/gpu/include/d3d ${PS4_VKD3D_SRC}/include ${PS4_MESA_SRC}/include)
 function(ps4_kit_link_vkd3d target)
     ps4_kit_link_mesa(${target})
-    target_sources(${target} PRIVATE ${PS4_KIT_DIR}/gpu/ps4_d3d12.c)
-    set_source_files_properties(${PS4_KIT_DIR}/gpu/ps4_d3d12.c PROPERTIES
+    target_sources(${target} PRIVATE ${PS4_KIT_DIR}/gpu/ps4_d3d12.c ${PS4_KIT_DIR}/gpu/ps4_d3dcompile.c)
+    set_source_files_properties(${PS4_KIT_DIR}/gpu/ps4_d3d12.c ${PS4_KIT_DIR}/gpu/ps4_d3dcompile.c PROPERTIES
         INCLUDE_DIRECTORIES "${PS4_VKD3D_SRC}/include;${PS4_MESA_SRC}/include;${PS4_KIT_DIR}/gpu"
         COMPILE_OPTIONS "-std=gnu11")
     target_link_libraries(${target} PRIVATE ${PS4_VKD3D_BUILD}/libvkd3d-utils.a ${PS4_VKD3D_BUILD}/libvkd3d.a
