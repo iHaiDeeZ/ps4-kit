@@ -92,11 +92,12 @@ static long ks_sysctl(int* mib, unsigned int len, void* old, size_t* oldlen) {
     register long r10 __asm__("r10") = (long)oldlen;
     register long r8 __asm__("r8") = 0;
     register long r9 __asm__("r9") = 0;
-    long rax = 202 /* SYS___sysctl */, rdx = (long)old;
+    long rax = 202 /* SYS___sysctl */, rdx = (long)old, rdi = (long)mib, rsi = (long)len;
     unsigned char failed;
+    /* every argument register in and out: a FreeBSD syscall's fast return restores none of r8-r11 (nor rcx) */
     __asm__ volatile("syscall\n\tsetc %1"
-                     : "+a"(rax), "=qm"(failed), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9)
-                     : "D"((long)mib), "S"((long)len)
+                     : "+a"(rax), "=qm"(failed), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9), "+D"(rdi), "+S"(rsi)
+                     :
                      : "rcx", "r11", "memory", "cc");
     return failed ? -rax : 0;
 }

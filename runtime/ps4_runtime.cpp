@@ -2302,7 +2302,14 @@ int kernelThreadGone(int tid) {
         return -1;
     long rax = 433, rdi = tid, rsi = 0;
     unsigned char failed;
-    __asm__ volatile("syscall\n\tsetc %1" : "+a"(rax), "=qm"(failed) : "D"(rdi), "S"(rsi) : "rcx", "r11", "memory", "cc");
+    // Everything a FreeBSD syscall may hand back changed is declared so: its fast return restores only rdi, rsi,
+    // rdx, rax and the callee-saved registers - rcx, r8, r9, r10 and r11 come back with whatever the kernel left
+    // there. GoW Ascension v00.07 declared rcx and r11 only: the loop around this call kept its pointer in r9,
+    // which came back 0, and the next look at a stack read address 0x10 (a crash at every boot).
+    __asm__ volatile("syscall\n\tsetc %1"
+                     : "+a"(rax), "=qm"(failed), "+D"(rdi), "+S"(rsi)
+                     :
+                     : "rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc");
     if (!failed)
         return 0;   // still there
     return rax == 3 /* ESRCH */ ? 1 : -1;
