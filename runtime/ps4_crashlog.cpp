@@ -64,6 +64,7 @@ PS4_WEAK int __real_close(int fd);
 
 extern "C" int pthread_getthreadid_np(void);  // libkernel (FreeBSD libthr)
 extern "C" int32_t ps4k_sceKernelMprotect(const void* addr, size_t len, int prot) __asm__("sceKernelMprotect");
+extern "C" int ps4_lazy_stack_fault(uint64_t address);  // ps4_runtime.cpp (ps4_kit_set_lazy_thread_stacks)
 
 namespace {
 
@@ -382,6 +383,11 @@ void* crashTimer(void*) {
 }
 
 void crashHandler(int sig, siginfo_t* info, void* context) {
+    // Not a crash: a lazily backed thread stack grew into its reserved part (backed now: the access
+    // runs again)
+    if ((sig == kSigSegv || sig == kSigBus) &&
+        ps4_lazy_stack_fault(*reinterpret_cast<const uint64_t*>(reinterpret_cast<char*>(info) + 24)))
+        return;
     static std::atomic<int> s_reporter{0};  // the thread writing the report
     static std::atomic<int> s_depth{0};
     const int self = pthread_getthreadid_np();

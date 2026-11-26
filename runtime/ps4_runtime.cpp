@@ -2149,6 +2149,7 @@ struct ThreadStart {
     void* (*start)(void*);
     void* arg;
     void* stack;   // a stack from the heap (g_stacksFromHeap), else null
+    int lazy;      // a lazily backed stack's slot + 1 (ps4_kit_set_lazy_thread_stacks), else 0
 };
 
 // --- Thread stacks from the heap (ps4_kit_set_thread_stacks_from_heap) ------------------------------
@@ -2224,9 +2225,152 @@ uint64_t newThreadCores() {
     const uint64_t cores = ps4_new_thread_cores;
     return cores ? cores : 0x3F;
 }
+
+// --- Lazily backed stacks (ps4_kit_set_lazy_thread_stacks) ---------------------------------------
+// A static recompiler wants huge host stacks: every guest call is a host call, and ps3recomp asks for
+// 256 MiB for each guest thread. Windows only reserves that much and commits pages as the stack grows;
+// the PS4 maps all of it at once, from the flexible memory pool (God of War: Ascension v00.01 had
+// ~290 MiB of it: its second such thread failed, and every thread after it). Asked for, a thread that
+// wants at least g_lazyStackFrom bytes gets the address range reserved only, its top
+// g_lazyStackInitial bytes backed with direct memory, and the rest backed as the thread reaches it: the
+// fault reaches the crash handler, on the thread's own signal stack, which maps direct memory there
+// (ps4_lazy_stack_fault) and the access runs again.
+// A system call that writes into a part not backed yet fails with EFAULT instead (the kernel hands the
+// app no fault for its own accesses), so each fault backs a margin below it too (g_lazyStackStep).
+// An ended thread's stack stays reserved and backed as far as it got, for the next thread that wants
+// one no larger.
+struct LazyStack {
+    uintptr_t base = 0;                // the reservation: a guard page, then the stack
+    size_t size = 0;                   // the stack, without the guard
+    std::atomic<uintptr_t> low{0};     // backed from here to the top
+    std::atomic<int> busy{0};          // a fault in it being handled
+    std::atomic<int> state{0};         // 1 a thread's, 2 ended (at `ended`)
+    uint64_t ended = 0;
+};
+constexpr int kLazyStacksMax = 512;
+LazyStack g_lazyStacks[kLazyStacksMax];
+std::atomic<int> g_lazyStackCount{0};
+std::mutex g_lazyStackLock;          // handing stacks out (never taken by the fault path)
+size_t g_lazyStackFrom = 0;          // 0: off
+size_t g_lazyStackInitial = 1 * MB;
+size_t g_lazyStackStep = 256 * 1024;
+std::atomic<uint64_t> g_lazyStackBacked{0};
+std::atomic<uint32_t> g_lazyStackFaults{0};
+pthread_key_t g_lazyStackKey;
+std::atomic<int> g_lazyStackKeyState{0};
+
+// Backs [from, to) (page aligned) with direct memory, the top first, in as few blocks as the pool
+// gives. Kernel calls and atomics only: it runs in the fault handler.
+bool backStackRange(uintptr_t from, uintptr_t to) {
+    while (from < to) {
+        size_t len = to - from;
+        for (;;) {
+            off_t phys = 0;
+            if (ps4k_sceKernelAllocateDirectMemory(0, ps4k_sceKernelGetDirectMemorySize(), len, PAGE, 0, &phys) == 0) {
+                void* at = reinterpret_cast<void*>(to - len);
+                if (ps4k_sceKernelMapDirectMemory(&at, len, PROT_CPU_RW, MAP_FIXED_FLAG, phys, PAGE) == 0)
+                    break;
+                ps4k_sceKernelReleaseDirectMemory(phys, len);
+                return false;
+            }
+            if (len <= PAGE)
+                return false;
+            len = (len / 2 + PAGE - 1) & ~(PAGE - 1);   // the pool is fragmented: smaller blocks
+        }
+        to -= len;
+        g_lazyStackBacked.fetch_add(len, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+void lazyStackEnded(void* value) {
+    const int index = static_cast<int>(reinterpret_cast<intptr_t>(value)) - 1;
+    if (index < 0 || index >= kLazyStacksMax)
+        return;
+    std::lock_guard<std::mutex> guard(g_lazyStackLock);
+    g_lazyStacks[index].ended = stackClockMs();
+    g_lazyStacks[index].state.store(2, std::memory_order_release);
+}
+
+// A stack of at least `size` bytes: an ended thread's (ended 3 s ago at least: the thread may still be
+// on it as it exits), else a new reservation. The slot index, or -1.
+int lazyStackFor(size_t size) {
+    size = (size + PAGE - 1) & ~(PAGE - 1);
+    std::lock_guard<std::mutex> guard(g_lazyStackLock);
+    if (g_lazyStackKeyState.load(std::memory_order_acquire) == 0) {
+        pthread_key_create(&g_lazyStackKey, lazyStackEnded);
+        g_lazyStackKeyState.store(2, std::memory_order_release);
+    }
+    const uint64_t now = stackClockMs();
+    const int count = g_lazyStackCount.load(std::memory_order_acquire);
+    int best = -1;
+    for (int i = 0; i < count; i++) {
+        const LazyStack& s = g_lazyStacks[i];
+        if (s.state.load(std::memory_order_acquire) == 2 && now - s.ended >= 3000 && s.size >= size &&
+            (best < 0 || s.size < g_lazyStacks[best].size))
+            best = i;
+    }
+    if (best >= 0) {
+        g_lazyStacks[best].state.store(1, std::memory_order_release);
+        return best;
+    }
+    if (count >= kLazyStacksMax)
+        return -1;
+    void* base = reserveAwayFromKernel(kStackGuard + size);
+    if (!base)
+        return -1;
+    LazyStack& s = g_lazyStacks[count];
+    s.base = reinterpret_cast<uintptr_t>(base);
+    s.size = size;
+    const uintptr_t top = s.base + kStackGuard + size;
+    const size_t initial = g_lazyStackInitial < size ? g_lazyStackInitial : size;
+    if (!backStackRange(top - initial, top)) {
+        ps4k_sceKernelMunmap(base, kStackGuard + size);
+        return -1;
+    }
+    s.low.store(top - initial, std::memory_order_release);
+    s.state.store(1, std::memory_order_release);
+    g_lazyStackCount.store(count + 1, std::memory_order_release);   // the fault handler sees it now
+    return count;
+}
 }  // namespace
 
 extern "C" {
+
+// A fault at `address`: inside a lazily backed stack below what is backed, it backs the stretch down to
+// the fault (and a margin under it) and returns 1, the access then runs again; else 0. Called first by
+// the crash handler (ps4_crashlog.cpp), on the faulting thread's signal stack.
+int ps4_lazy_stack_fault(uint64_t address) {
+    const int count = g_lazyStackCount.load(std::memory_order_acquire);
+    for (int i = 0; i < count; i++) {
+        LazyStack& s = g_lazyStacks[i];
+        const uintptr_t lo = s.base + kStackGuard;   // (the guard page under it: a real overflow)
+        if (address < lo || address >= lo + s.size)
+            continue;
+        const uintptr_t before = s.low.load(std::memory_order_acquire);
+        if (address >= before)
+            return 0;   // backed already: a fault of another kind
+        int expected = 0;
+        while (!s.busy.compare_exchange_weak(expected, 1, std::memory_order_acquire)) {
+            expected = 0;
+            sched_yield();
+        }
+        bool ok = true;
+        const uintptr_t low = s.low.load(std::memory_order_acquire);
+        if (address < low) {
+            uintptr_t from = static_cast<uintptr_t>(address) & ~(PAGE - 1);
+            from = from > lo + g_lazyStackStep ? from - g_lazyStackStep : lo;
+            ok = backStackRange(from, low);
+            if (ok) {
+                s.low.store(from, std::memory_order_release);
+                g_lazyStackFaults.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        s.busy.store(0, std::memory_order_release);
+        return ok ? 1 : 0;   // (not ok: out of direct memory; the crash report says this thread ran out of stack)
+    }
+    return 0;
+}
 
 // Every thread's outermost frame of app code. Unwinding past it steps into the system library that
 // started the thread, which the eboot's unwind tables don't cover: libunwind then searches all of
@@ -2238,6 +2382,8 @@ __attribute__((noinline, disable_tail_calls)) void* ps4_thread_entry(void* raw) 
     free(raw);
     if (start.stack)
         pthread_setspecific(g_stackKey, start.stack);   // (its end hands the stack back: stackEnded)
+    if (start.lazy)
+        pthread_setspecific(g_lazyStackKey, reinterpret_cast<void*>(static_cast<intptr_t>(start.lazy)));
     ps4k_scePthreadSetaffinity(ps4k_scePthreadSelf(), newThreadCores());
     if (ps4_new_thread_priority)
         ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), ps4_new_thread_priority);
@@ -2292,7 +2438,38 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (
     void* givenStack = nullptr;
     size_t givenSize = 0;
     const bool callerStack = attr && pthread_attr_getstack(attr, &givenStack, &givenSize) == 0 && givenStack;
-    if (wrapped && g_stacksFromHeap && !callerStack) {
+    // a very large stack: reserved, backed as it is used (ps4_kit_set_lazy_thread_stacks)
+    size_t asked = 0;
+    if (attr)
+        pthread_attr_getstacksize(attr, &asked);
+    if (wrapped && g_lazyStackFrom && !callerStack && asked >= g_lazyStackFrom) {
+        const int index = lazyStackFor(asked);
+        pthread_attr_t own;
+        if (index >= 0 && pthread_attr_init(&own) == 0) {
+            copyThreadAttr(attr, &own);
+            const LazyStack& s = g_lazyStacks[index];
+            if (pthread_attr_setstack(&own, reinterpret_cast<void*>(s.base + kStackGuard), s.size) == 0) {
+                *wrapped = {start, arg, nullptr, index + 1};
+                result = __real_pthread_create(thread, &own, ps4_thread_entry, wrapped);
+            }
+            pthread_attr_destroy(&own);
+        }
+        if (index >= 0 && result != 0) {
+            std::lock_guard<std::mutex> guard(g_lazyStackLock);
+            g_lazyStacks[index].ended = 0;   // free for the next one at once: no thread ran on it
+            g_lazyStacks[index].state.store(2, std::memory_order_release);
+        }
+        if (result != 0 && ps4_boot_trace) {
+            static std::atomic<unsigned> s_lazyFailures{0};
+            if (s_lazyFailures.fetch_add(1) < 5) {
+                char line[128];
+                snprintf(line, sizeof(line), "threads: a lazily backed %zu MiB stack did not work (%d)", asked / MB,
+                         index < 0 ? -1 : result);
+                ps4_boot_trace(line);
+            }
+        }
+    }
+    if (result != 0 && wrapped && g_stacksFromHeap && !callerStack) {
         int state = 0;
         if (g_stackKeyState.compare_exchange_strong(state, 1)) {
             pthread_key_create(&g_stackKey, stackEnded);
@@ -2369,6 +2546,18 @@ void ps4_kit_set_new_thread_cores(uint64_t mask) { ps4_new_thread_cores = mask &
 void ps4_kit_set_min_thread_stack(size_t bytes) { g_minThreadStack = bytes; }
 void ps4_kit_set_default_thread_stack(size_t bytes) { g_defaultThreadStack = bytes; }
 void ps4_kit_set_thread_stacks_from_heap(int on) { g_stacksFromHeap = on != 0; }
+void ps4_kit_set_lazy_thread_stacks(size_t from, size_t initial) {
+    g_lazyStackFrom = from;
+    if (initial)
+        g_lazyStackInitial = (initial + PAGE - 1) & ~(PAGE - 1);
+}
+void ps4_kit_lazy_stack_stats(ps4_kit_lazy_stack_stats_t* out) {
+    if (!out)
+        return;
+    out->stacks = static_cast<uint32_t>(g_lazyStackCount.load(std::memory_order_acquire));
+    out->faults = g_lazyStackFaults.load(std::memory_order_relaxed);
+    out->backed_bytes = g_lazyStackBacked.load(std::memory_order_relaxed);
+}
 void ps4_kit_set_boost_priority(int priority) { g_boostPriority = clampInt(priority, 256, 767); }
 void ps4_kit_set_new_thread_priority(int priority) { ps4_new_thread_priority = priority ? clampInt(priority, 256, 767) : 0; }
 void ps4_kit_set_thread_priority(int priority) { ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), clampInt(priority, 256, 767)); }

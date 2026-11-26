@@ -176,6 +176,20 @@ void ps4_kit_set_default_thread_stack(size_t bytes);
 // New threads' stacks from the kit's heap (direct memory) instead of the system's, which come out of
 // the flexible memory pool the app's processes share; a guard page under each (default off)
 void ps4_kit_set_thread_stacks_from_heap(int on);
+// Threads that ask for at least `from` bytes of stack get the range reserved and backed with direct
+// memory as they reach it, `initial` bytes at the top at once (0: keep the current, default 1 MiB), as
+// Windows commits a reserved stack: for static recompilers' huge stacks (ps3recomp: 256 MiB a guest
+// thread), which the PS4 would otherwise map whole, out of the flexible memory pool. The faults are
+// handled in the crash handler (ps4_crashlog.cpp), on each thread's signal stack. A system call that
+// writes into a part not yet backed fails with EFAULT, so each fault backs 256 KiB below it as well.
+// An ended thread's stack is kept for the next one (default 0: off)
+void ps4_kit_set_lazy_thread_stacks(size_t from, size_t initial);
+typedef struct {
+    uint32_t stacks;        // reserved so far (in use and kept)
+    uint32_t faults;        // faults that backed more of one
+    uint64_t backed_bytes;  // direct memory behind them
+} ps4_kit_lazy_stack_stats_t;
+void ps4_kit_lazy_stack_stats(ps4_kit_lazy_stack_stats_t* out);
 // Raises the calling thread above the default priority (256 highest .. 767 lowest, 700 default):
 // for threads that never spin on another thread's locks (GPU submission, emulated CPUs).
 void ps4_boost_thread(void);
