@@ -92,11 +92,35 @@ struct Swapchain {
 };
 
 VkInstance g_instance = VK_NULL_HANDLE;
+template <typename T>
+T device_fn_early(VkDevice device, const char* name) {
+    return reinterpret_cast<T>(vk_common_GetDeviceProcAddr(device, name));
+}
 VkPhysicalDevice g_physical = VK_NULL_HANDLE;
 VkDevice g_device = VK_NULL_HANDLE;
-// the real submits of g_device (resolved once per device, not per submit)
-PFN_vkQueueSubmit g_queue_submit = nullptr;
-PFN_vkQueueSubmit2 g_queue_submit2 = nullptr;
+// the real submits of g_device (resolved once per device, not per submit). A process can have more than one
+// device (Wisp's web process: Zink's, and Dawn's for WebGPU): g_device is the first live one, and when it goes
+// another live device takes its place, so a device that goes never takes the others' submits with it (Wisp
+// v00.34: Dawn's device destroyed, Zink's next submit called address 0).
+std::atomic<PFN_vkQueueSubmit> g_queue_submit{nullptr};
+std::atomic<PFN_vkQueueSubmit2> g_queue_submit2{nullptr};
+std::mutex g_device_lock;
+std::vector<VkDevice> g_live_devices;
+
+// (g_device_lock held) g_device and its submits from `device`, or none
+void adopt_device(VkDevice device) {
+    g_device = device;
+    PFN_vkQueueSubmit submit = nullptr;
+    PFN_vkQueueSubmit2 submit2 = nullptr;
+    if (device) {
+        submit = device_fn_early<PFN_vkQueueSubmit>(device, "vkQueueSubmit");
+        // (core in 1.3; a 1.2 device with VK_KHR_synchronization2 only has the KHR name)
+        submit2 = device_fn_early<PFN_vkQueueSubmit2>(device, "vkQueueSubmit2");
+        if (!submit2) submit2 = device_fn_early<PFN_vkQueueSubmit2>(device, "vkQueueSubmit2KHR");
+    }
+    g_queue_submit.store(submit, std::memory_order_release);
+    g_queue_submit2.store(submit2, std::memory_order_release);
+}
 
 int g_video = -1;
 OrbisKernelEqueue g_flip_queue = 0;
@@ -303,11 +327,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkD
     g_physical = physical;
     VkResult r = real(physical, &copy, alloc, device);
     if (r == VK_SUCCESS) {
-        g_device = *device;
-        g_queue_submit = device_fn<PFN_vkQueueSubmit>(*device, "vkQueueSubmit");
-        // (core in 1.3; a 1.2 device with VK_KHR_synchronization2 only has the KHR name)
-        g_queue_submit2 = device_fn<PFN_vkQueueSubmit2>(*device, "vkQueueSubmit2");
-        if (!g_queue_submit2) g_queue_submit2 = device_fn<PFN_vkQueueSubmit2>(*device, "vkQueueSubmit2KHR");
+        std::lock_guard lk(g_device_lock);
+        g_live_devices.push_back(*device);
+        if (g_device == VK_NULL_HANDLE) adopt_device(*device);
     }
     log("ps4kit/wsi: vkCreateDevice with %u extensions = %d", copy.enabledExtensionCount, int(r));
     for (uint32_t k = 0; k < copy.enabledExtensionCount; k++) log("ps4kit/wsi:   %s", copy.ppEnabledExtensionNames[k]);
@@ -715,10 +737,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
             }
     }
     device_fn<PFN_vkDestroyDevice>(device, "vkDestroyDevice")(device, alloc);
-    if (device == g_device) {
-        g_device = VK_NULL_HANDLE;
-        g_queue_submit = nullptr;
-        g_queue_submit2 = nullptr;
+    if (device) {
+        std::lock_guard lk(g_device_lock);
+        g_live_devices.erase(std::remove(g_live_devices.begin(), g_live_devices.end(), device), g_live_devices.end());
+        if (device == g_device) adopt_device(g_live_devices.empty() ? VK_NULL_HANDLE : g_live_devices.front());
     }
 }
 
@@ -955,7 +977,7 @@ bool is_timeline(VkSemaphore s) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
-    PFN_vkQueueSubmit real = g_queue_submit;
+    PFN_vkQueueSubmit real = g_queue_submit.load(std::memory_order_acquire);
     // (most submits carry no semaphores at all: straight through, without copies)
     bool any = false;
     for (uint32_t k = 0; k < count && !any; k++)
@@ -1007,7 +1029,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const 
 
 VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits,
                                             VkFence fence) {
-    PFN_vkQueueSubmit2 real = g_queue_submit2;
+    PFN_vkQueueSubmit2 real = g_queue_submit2.load(std::memory_order_acquire);
     bool any = false;
     for (uint32_t k = 0; k < count && !any; k++)
         any = submits[k].waitSemaphoreInfoCount || submits[k].signalSemaphoreInfoCount;
