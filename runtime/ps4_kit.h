@@ -109,8 +109,11 @@ void ps4_kit_configure_heap(ps4_kit_heap_options* options);
 void ps4_kit_set_arena_threads(const char* const* names, int count);
 // The same for allocation-heavy compiler threads (LLVM, shader compilers): big arenas.
 void ps4_kit_set_big_arena_threads(const char* const* names, int count);
-// Called when a thread names itself; gives it an arena if the name is listed.
+// Called when a thread names itself; gives it an arena if the name is listed, and its listed priority.
 void ps4_heap_private_arena(const char* name);
+// A priority (256 highest .. 767 lowest, 700 the default) for threads of this name (a pattern ending in '*'
+// matches by prefix), applied when a thread names itself (ps4_watch_thread). The string is kept, not copied.
+void ps4_kit_set_thread_priority_by_name(const char* name, int priority);
 // Gives the calling thread an arena now, whatever its name (big: 1 for a big arena). 1 if it has one.
 int ps4_kit_private_arena(int big);
 // Automatic arenas at run time: the lock waits after which a thread gets one (0: none from now on;

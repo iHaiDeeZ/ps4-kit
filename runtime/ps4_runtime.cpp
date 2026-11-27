@@ -1025,6 +1025,10 @@ void trimOverflowHeaps() {
 // ~40 min to compile).
 constexpr int MAX_PATTERNS = 64;
 const char* g_arenaNames[MAX_PATTERNS];
+// Priorities by thread name (ps4_kit_set_thread_priority_by_name): patterns as for arenas
+const char* g_priorityNames[MAX_PATTERNS];
+int g_priorityValues[MAX_PATTERNS];
+int g_priorityNameCount = 0;
 int g_arenaNameCount = 0;
 const char* g_bigArenaNames[MAX_PATTERNS];
 int g_bigArenaNameCount = 0;
@@ -1436,9 +1440,32 @@ void ps4_kit_set_big_arena_threads(const char* const* names, int count) {
     __atomic_store_n(&g_bigArenaNameCount, count, __ATOMIC_RELEASE);
 }
 
+// A priority for threads by their name (OrbisWeb: WebKit's compiler threads). The PS4 runs an app's threads
+// by priority alone, with no turns among threads of one priority: six compiler threads at the default held
+// every core while a game compiled, and its own thread waited behind them; a step below the default they take
+// only the cores nothing else wants. Applied when a thread names itself (below). At most 64 patterns, kept
+// (string literals); one ending in '*' matches by prefix.
+void ps4_kit_set_thread_priority_by_name(const char* name, int priority) {
+    const int n = __atomic_load_n(&g_priorityNameCount, __ATOMIC_ACQUIRE);
+    if (!name || n >= MAX_PATTERNS)
+        return;
+    g_priorityNames[n] = name;
+    g_priorityValues[n] = clampInt(priority, 256, 767);
+    __atomic_store_n(&g_priorityNameCount, n + 1, __ATOMIC_RELEASE);
+}
+
 // Gives the calling thread a private arena if the app listed its name (called when a thread names
-// itself: SetThreadName -> ps4_watch_thread -> here).
+// itself: SetThreadName -> ps4_watch_thread -> here), and the priority listed for its name.
 void ps4_heap_private_arena(const char* name) {
+    if (name) {
+        const int n = __atomic_load_n(&g_priorityNameCount, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < n; i++) {
+            if (nameListed(name, &g_priorityNames[i], 1)) {
+                ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), g_priorityValues[i]);
+                break;
+            }
+        }
+    }
     if (t_arena || !name)
         return;
     const bool big = nameListed(name, g_bigArenaNames, __atomic_load_n(&g_bigArenaNameCount, __ATOMIC_ACQUIRE));
