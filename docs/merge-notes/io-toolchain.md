@@ -57,6 +57,13 @@ Conker and Vita3K copies were identical (md5 85c4cb73). Kit changes:
 
 The PS4 refuses new files at about 250 open at once (ps4_crashlog.cpp's open()/close() tracking lists what is open and who opened it). A loader that opens a whole set of files up front hits it even though nothing leaks. Crema, 2026-11-16: Cemu opened every content file (`.app`) of a Wii U title in its download form (title.tmd + .app files) at mount time. Breath of the Wild's base (126 files) plus its update (214) went past the limit, so the update failed to mount; the same game unpacked (code/content/meta folders) worked. The fix opens each content file when it is first read and keeps at most 48 per title open, closing the least recently read one (Cemu `FSTDataSourceApp`, under `__ORBIS__`). Any port whose loader opens split archives or per-chunk files all at once needs the same treatment. A second trap from the same fix: the PS4's /data is case-sensitive, and the download tools had written those files with uppercase hex (`0000000A.app`) where Cemu asks for lowercase. Cemu's unix FileStream silently falls back to a case-insensitive search of the folder, std::filesystem doesn't, so an existence check through std::filesystem called the files missing (Crema Lab v03.46). `stat()` itself works on the PS4. Look names up case-insensitively once per folder, or check with the same open path the reads use.
 
+### HTTPS and a console clock that is off
+
+A PS4's date can be wrong. Crema, 2026-11-19, on a PS4 Pro (Lab v03.52): curl with the CA bundle refused GitHub with "SSL certificate problem: certificate is not yet valid", so the console's date was before the certificate's start. On such a console, everything that checks a certificate against a CA fails: updaters, downloads, an app's own server.
+
+- **For a server of the app's own:** pin its public key with curl's `CURLOPT_PINNEDPUBLICKEY` (`sha256//<base64 of the key's SHA-256>`), with `CURLOPT_SSL_VERIFYPEER` and `CURLOPT_SSL_VERIFYHOST` at 0. curl then compares the key and checks no dates. Tested on the PC: `curl -k --pinnedpubkey` accepts the server's own key and refuses another one (exit 90). Crema Network's plan is in CEMUPS4 `server/DESIGN.md`.
+- **For HTTPS the app doesn't control (GitHub):** when curl says "not yet valid" or "expired", tell the player to check the PS4's date and time.
+
 ### ps4_modules.cpp: system modules before main
 
 Conker, SSBU, Vita3K identical (md5 5b525086). Kept the five modules (SystemService, UserService, VideoOut, AudioOut, Pad) at constructor priority 102. Generalized:
