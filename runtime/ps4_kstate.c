@@ -102,6 +102,32 @@ static long ks_sysctl(int* mib, unsigned int len, void* old, size_t* oldlen) {
     return failed ? -rax : 0;
 }
 
+/* rtprio_thread(2), the system call under scePthreadSetprio and scePthreadGetprio. Those two take the target
+ * thread's lock in libkernel first, and a thread that stands ready with no core while it holds that lock (it was
+ * changing its own priority, say) then blocks the caller for as long as it starves: the guard, the one thing that
+ * would have given it a core, sat asleep in umtxn while 33 threads stood ready with no core and God of War:
+ * Ascension froze for good (v00.18 on the PS4 Pro, six SPU workers, 2026-11-27). The system call takes no lock in
+ * the app. Its numbers are checked against the kernel view at ks_calibrate (s_rtp_ok). */
+struct ks_rtprio {
+    unsigned short type, prio;
+};
+#define KS_RTP_LOOKUP 0
+#define KS_RTP_SET 1
+static long ks_rtprio_thread(int function, int lwpid, struct ks_rtprio* rtp) {
+    register long r10 __asm__("r10") = 0;
+    register long r8 __asm__("r8") = 0;
+    register long r9 __asm__("r9") = 0;
+    long rax = 466 /* SYS_rtprio_thread */, rdx = (long)rtp, rdi = function, rsi = lwpid;
+    unsigned char failed;
+    __asm__ volatile("syscall\n\tsetc %1"
+                     : "+a"(rax), "=qm"(failed), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9), "+D"(rdi), "+S"(rsi)
+                     :
+                     : "rcx", "r11", "memory", "cc");
+    return failed ? -rax : 0;
+}
+static int s_rtp_ok;  /* 1: rtprio_thread's prio + s_rtp_off = the kernel view's priority (256..767), and a set came back */
+static int s_rtp_off;
+
 /* FreeBSD 9's struct kinfo_proc (amd64, sys/user.h); checked and moved by ks_calibrate */
 static struct {
     int size, pid, tid, tdname, wmesg, lockname, stat, oncpu, lastcpu, kiflag, slptime, runtime;
@@ -236,22 +262,46 @@ static void ks_calibrate(const char* restore_name) {
         ks_str(&l, e[kl.stat] == 2 ? " (running: the layout holds)" : " (not running: states may be misread)");
         /* the priority: this thread at 700, then at 256 - the 16-bit field that follows it */
         unsigned short at700[4], at256[4];
+        struct ks_rtprio r700 = {0, 0}, r256 = {0, 0};
         const int was = ps4_kit_thread_priority();
         ps4_kit_set_thread_priority(700);
+        const long e700 = ks_rtprio_thread(KS_RTP_LOOKUP, 0, &r700);
         n = read_all();
         e = find_own(n, own);
         for (int i = 0; i < 4; i++) at700[i] = e ? rec_pri(e, i) : 0;
         ps4_kit_set_thread_priority(256);
+        const long e256 = ks_rtprio_thread(KS_RTP_LOOKUP, 0, &r256);
         n = read_all();
         e = find_own(n, own);
         for (int i = 0; i < 4; i++) at256[i] = e ? rec_pri(e, i) : 0;
-        if (was > 0) ps4_kit_set_thread_priority(was);
         for (int i = 0; i < 4 && s_pri_field < 0; i++)
             if (at700[i] != at256[i]) {
                 s_pri_field = i;
                 s_pri_raw256 = at256[i];
                 s_pri_raw700 = at700[i];
             }
+        /* rtprio_thread's numbers: one offset from the kernel view's (700 and 256 apart as much there), and a set
+         * to 257 by the system call that the kernel view then shows */
+        long e257 = 1; /* 1 not tried, 0 set, < 0 its error */
+        int seen257 = -1;
+        if (!e700 && !e256 && r700.type == r256.type && (int)r700.prio - (int)r256.prio == 700 - 256 &&
+            s_pri_field >= 0) {
+            const int off = 700 - (int)r700.prio;
+            struct ks_rtprio t = {r256.type, (unsigned short)(257 - off)}, back = {0, 0};
+            e257 = ks_rtprio_thread(KS_RTP_SET, 0, &t);
+            if (!e257 && !ks_rtprio_thread(KS_RTP_LOOKUP, 0, &back) && back.prio == t.prio) {
+                n = read_all();
+                e = find_own(n, own);
+                const int raw = e ? rec_pri(e, s_pri_field) : -1;
+                if (raw >= 0 && s_pri_raw700 != s_pri_raw256)
+                    seen257 = 256 + (raw - s_pri_raw256) * (700 - 256) / (s_pri_raw700 - s_pri_raw256);
+                if (seen257 == 257) {
+                    s_rtp_off = off;
+                    s_rtp_ok = 1;
+                }
+            }
+        }
+        if (was > 0) ps4_kit_set_thread_priority(was);
         ks_str(&l, "; priority fields at 700: ");
         for (int i = 0; i < 4; i++) {
             if (i) ks_str(&l, "/");
@@ -266,6 +316,32 @@ static void ks_calibrate(const char* restore_name) {
             ks_str(&l, " (field ");
             ks_num(&l, s_pri_field);
             ks_str(&l, ")");
+        }
+        ks_str(&l, "; rtprio_thread: ");
+        if (e700 || e256) {
+            ks_str(&l, "error ");
+            ks_num(&l, -(e700 ? e700 : e256));
+        } else {
+            ks_str(&l, "type ");
+            ks_num(&l, r700.type);
+            ks_str(&l, ", prio ");
+            ks_num(&l, r700.prio);
+            ks_str(&l, " at 700, ");
+            ks_num(&l, r256.prio);
+            ks_str(&l, " at 256");
+            if (s_rtp_ok) {
+                ks_str(&l, ", a set to 257 shows as 257: the guard raises by it (no lock)");
+            } else if (e257 == 1) {
+                ks_str(&l, ": no one offset, not used");
+            } else if (e257 < 0) {
+                ks_str(&l, ", a set to 257 failed (error ");
+                ks_num(&l, -e257);
+                ks_str(&l, "): not used");
+            } else {
+                ks_str(&l, ", a set to 257 shows as ");
+                ks_num(&l, seen257);
+                ks_str(&l, ": not used");
+            }
         }
     }
     {
@@ -531,11 +607,39 @@ static void entry_name(guard_entry* e, const ps4_kstate_thread_t* t) {
     }
 }
 
+/* The guard's raise and its undo. By rtprio_thread when the calibration checked its numbers: any thread of the
+ * app, and no lock (s_rtp_ok); else through the kit's thread watch (scePthreadSetprio: the kit's threads only,
+ * and it can block on a starved thread's lock). 0 raised, 1 at or above the boost already, -1 not raised. */
+static int g_raise(int tid, int boost, int* old, struct ks_rtprio* old_rtp) {
+    *old = -1;
+    if (s_rtp_ok) {
+        if (ks_rtprio_thread(KS_RTP_LOOKUP, tid, old_rtp)) return -1;
+        *old = (int)old_rtp->prio + s_rtp_off;
+        if (*old > 0 && *old <= boost) return 1;
+        struct ks_rtprio b = {old_rtp->type, (unsigned short)(boost - s_rtp_off)};
+        return ks_rtprio_thread(KS_RTP_SET, tid, &b) ? -1 : 0;
+    }
+    return ps4_watched_set_priority(tid, boost, old, 1);
+}
+static void g_undo(int tid, int boost, int old, const struct ks_rtprio* old_rtp) {
+    if (s_rtp_ok) {
+        /* only if it is still at the boost: a thread that set its own priority meanwhile keeps that */
+        struct ks_rtprio now;
+        if (!ks_rtprio_thread(KS_RTP_LOOKUP, tid, &now) && (int)now.prio + s_rtp_off == boost) {
+            struct ks_rtprio back = *old_rtp;
+            ks_rtprio_thread(KS_RTP_SET, tid, &back);
+        }
+        return;
+    }
+    ps4_watched_set_priority(tid, old, NULL, 0);
+}
+
 static void* guard_thread(void* arg) {
     (void)arg;
     static ps4_kstate_thread_t cur[KS_MAX];
     static struct {
         int tid, old;
+        struct ks_rtprio old_rtp;
     } boosted[KS_MAX];
     int nboosted = 0;
     ps4_kit_name_thread("ps4 guard");
@@ -554,7 +658,8 @@ static void* guard_thread(void* arg) {
         ks_num(&l, s_guard.starve_ms);
         ks_str(&l, " ms is raised to priority ");
         ks_num(&l, s_guard.boost);
-        ks_str(&l, " until the next pass\n");
+        ks_str(&l, s_rtp_ok ? " until the next pass (rtprio_thread: any thread, no lock)\n"
+                            : " until the next pass (scePthreadSetprio: the kit's threads)\n");
         if (s_ready > 0) ks_put(s_guard.log_fd, &l);
     }
     if (s_ready <= 0) return NULL;
@@ -563,7 +668,7 @@ static void* guard_thread(void* arg) {
     for (;;) {
         ks_sleep_ms(s_guard.period_ms);
         /* the last pass's raised threads back first */
-        for (int i = 0; i < nboosted; i++) ps4_watched_set_priority(boosted[i].tid, boosted[i].old, NULL, 0);
+        for (int i = 0; i < nboosted; i++) g_undo(boosted[i].tid, s_guard.boost, boosted[i].old, &boosted[i].old_rtp);
         nboosted = 0;
         if (!s_guard.on) continue;
         const unsigned long long t0 = ks_now_us();
@@ -595,7 +700,8 @@ static void* guard_thread(void* arg) {
             if (e->ready_ms >= s_guard.starve_ms) {
                 e->starved++;
                 int old = -1;
-                const int set = nboosted < KS_MAX ? ps4_watched_set_priority(t->tid, s_guard.boost, &old, 1) : -2;
+                struct ks_rtprio old_rtp = {0, 0};
+                const int set = nboosted < KS_MAX ? g_raise(t->tid, s_guard.boost, &old, &old_rtp) : -2;
                 if (set == -1 || set == 1) {
                     /* starved, and not to be raised: not one of the kit's threads, or already at or above the
                      * boost (once a thread: the report shows who) */
@@ -610,14 +716,16 @@ static void* guard_thread(void* arg) {
                         if (set == 1) ks_num(&l, old);
                         ks_str(&l, ") stood ready with no core for ");
                         ks_num(&l, e->ready_ms);
-                        ks_str(&l, set == 1 ? " ms at or above the boost's priority: left alone\n"
-                                            : " ms and is not one of the kit's threads: left alone\n");
+                        ks_str(&l, set == 1    ? " ms at or above the boost's priority: left alone\n"
+                                   : s_rtp_ok ? " ms and rtprio_thread could not raise it: left alone\n"
+                                              : " ms and is not one of the kit's threads: left alone\n");
                         ks_put(s_guard.log_fd, &l);
                     }
                 }
                 if (set == 0) {
                     boosted[nboosted].tid = t->tid;
                     boosted[nboosted].old = old;
+                    boosted[nboosted].old_rtp = old_rtp;
                     nboosted++;
                     e->boosts++;
                     e->boosts_all++;
