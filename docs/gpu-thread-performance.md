@@ -2,7 +2,8 @@
 
 Findings from Crema (Cemu, CEMUPS4) for any port whose render thread records many Vulkan draws.
 "Measured" means on the console (base PS4, .90); "not measured yet" marks changes that are built but
-waiting for a console run.
+waiting for a console run. Xbox 360 games recompiled with ReXGlue (their command processor, presenting,
+occlusion queries, Unreal Engine 3) have their own page: [rexglue-ports.md](rexglue-ports.md).
 
 ## Where a draw-heavy render thread spends its time (measured)
 
