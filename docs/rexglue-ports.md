@@ -61,6 +61,26 @@ follows the number of draws. What took draws or per-draw work away:
   events a frame, because xenia-canary's "AO Upscaling Fix" (carried by the PC port) returns from Unreal's
   occlusion-test pass at its first instruction. `scripts/x360/pm4-packets.py ... 5b` finds the function that writes
   the queries' `EVENT_WRITE_ZPD` packets; `xrefs.py calls` walks up to the pass that issues them.
+  **Built for Gears of War 2 v00.08 (not measured yet), what it took:**
+  - *The tests need the pre-pass.* Unreal issues them right after the depth pre-pass, before the base pass; with the
+    pre-pass left out (above) they test against a cleared depth buffer and hide nothing. Culling turns it back on, so
+    it only pays off where it hides more draws than the pre-pass adds.
+  - *D3D's protocol (Xbox 360, decompiled from Gears of War 2):* BEGIN points `RB_SAMPLE_COUNT_ADDR` at report + 0x20
+    and writes the event; END writes 0xFFFFFEED into the report's ZPass_A/ZPass_B with `MEM_WRITE`, then a
+    `WAIT_REG_MEM` until both read so, then the event at the report. GetData is "not done" while both still hold
+    the marker, else (END A + B) - (BEGIN A + B), counts little-endian. **An answer for an older use of the same
+    report written between those markers and the END makes that `WAIT_REG_MEM` wait forever:** count a generation
+    per report, moved on at every BEGIN (report = address - 0x20) and END, and write only an answer of the current
+    one.
+  - *No render pass broken:* begin the host query inside the open render pass; end it before every render pass end
+    and begin another in the guest's next render pass (not the render target cache's transfer passes); sum them.
+  - *No waits:* at the submission's end, `vkCmdCopyQueryPoolResults` (32-bit, `WAIT_BIT`, runs of indices, then a
+    TRANSFER -> HOST barrier) into host-coherent memory whose slots hold 0xFFFFFFFF until the GPU writes them; any
+    thread sums written slots in submission order, writes the report, sets the slots back and frees the queries,
+    which the next submission resets before use. The game's result fetch (Unreal's `RHIGetOcclusionQueryResult`
+    spins on GetData with D3DGETDATA_FLUSH) becomes a native function: GetData once, poll the answers, GetData again,
+    still not done -> "visible". End the submission at the first draw after a run of queries, so the answers come
+    back before the next frame asks.
 
 ## The game's own threads (flat profiles)
 
