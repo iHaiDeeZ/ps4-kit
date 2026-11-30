@@ -158,6 +158,11 @@ void ps4_kstate_report(int fd, const char* title, int interval_ms);
 // starvation boost; Windows has both). Its lines go to log_fd with write().
 void ps4_kit_start_starvation_guard(int period_ms, int starve_ms, int boost_priority, int log_fd);
 void ps4_guard_set_enabled(int on);
+// The guard looks after the threads of the app's other processes too, those watch_pid(pid) is
+// non-zero for (an app that runs processes of its own: WinePS4's programs). Raised by rtprio_thread
+// where the kernel lets it (else "left alone", once a thread). watch_pid is called from the guard's
+// thread: no locks.
+void ps4_guard_watch(int (*watch_pid)(int pid));
 // "cores (N looks): name 97%, name 85%, ...; starved and raised N (name xN, ...); look N us (max N)":
 // the share of the guard's looks that found each thread on a core since the previous call (the top
 // `top`), and the threads it raised.

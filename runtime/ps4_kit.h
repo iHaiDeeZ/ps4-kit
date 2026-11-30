@@ -204,6 +204,14 @@ void ps4_kit_set_boost_priority(int priority);  // default 650 (audio stays high
 // keeps its core, so a process whose threads must win over another's (or yield to them) sets it.
 extern int ps4_new_thread_priority;
 void ps4_kit_set_new_thread_priority(int priority);
+// How new threads take turns with threads of their priority: 0 (the default) the system's, first in
+// first out (a busy thread keeps its core); 3 round robin (SCE_KERNEL_SCHED_RR: ~4 ms turns, as a PC's
+// time slices). For code written for Windows, whose busy waits count on turns: WinePS4's programs; the
+// PS4 RPCS3 port's SPU threads (Tekken 6 +3%, GTA IV's standstill gone); 3-5% slower for all threads.
+// ps4_kit_set_thread_policy changes the calling thread's (0, or the system's error).
+extern int ps4_new_thread_policy;
+void ps4_kit_set_new_thread_policy(int policy);
+int ps4_kit_set_thread_policy(int policy);
 // The calling thread's priority (256 .. 767), set and read (-1: not read).
 void ps4_kit_set_thread_priority(int priority);
 int ps4_kit_thread_priority(void);

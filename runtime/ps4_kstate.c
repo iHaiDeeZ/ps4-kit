@@ -406,17 +406,24 @@ static void fill(ps4_kstate_thread_t* t, const unsigned char* e) {
     t->priority = decode_priority(e);
 }
 
-static int read_own(ps4_kstate_thread_t* out, int max, int wait_ms) {
+/* (ps4_guard_watch) the app's other processes the guard looks after too */
+static int (*s_watch_pid)(int pid);
+
+/* this process's threads, and with watched the other processes' watch_pid takes */
+static int read_threads(ps4_kstate_thread_t* out, int max, int wait_ms, int watched) {
     if (s_ready <= 0 || !buf_lock(wait_ms)) return -1;
     const int n = read_all(), pid = getpid();
+    int (*watch)(int) = watched ? s_watch_pid : NULL;
     int count = 0;
     for (int i = 0; i < n && count < max; i++) {
         const unsigned char* e = s_buf + (size_t)i * kl.size;
-        if (rec_int(e, kl.pid) == pid) fill(&out[count++], e);
+        const int p = rec_int(e, kl.pid);
+        if (p == pid || (watch && p > 0 && watch(p))) fill(&out[count++], e);
     }
     buf_unlock();
     return n ? count : -1;
 }
+static int read_own(ps4_kstate_thread_t* out, int max, int wait_ms) { return read_threads(out, max, wait_ms, 0); }
 
 int ps4_kstate_read(ps4_kstate_thread_t* out, int max) { return read_own(out, max, 1000); }
 
@@ -459,7 +466,7 @@ static void put_state(ks_line* l, const ps4_kstate_thread_t* t) {
     }
 }
 
-#define KS_MAX 256
+#define KS_MAX 512  /* (threads: the guard may watch the app's other processes too, ps4_guard_watch) */
 
 void ps4_kstate_report(int fd, const char* title, int interval_ms) {
     static ps4_kstate_thread_t a[KS_MAX], b[KS_MAX]; /* (one report at a time: the caller's watchdog) */
@@ -672,7 +679,7 @@ static void* guard_thread(void* arg) {
         nboosted = 0;
         if (!s_guard.on) continue;
         const unsigned long long t0 = ks_now_us();
-        const int n = read_own(cur, KS_MAX, 50);
+        const int n = read_threads(cur, KS_MAX, 50, 1);
         const unsigned long long cost = ks_now_us() - t0;
         if (n < 0) continue;
         s_guard.passes++;
@@ -797,6 +804,7 @@ void ps4_kit_start_starvation_guard(int period_ms, int starve_ms, int boost_prio
 }
 
 void ps4_guard_set_enabled(int on) { s_guard.on = on != 0; }
+void ps4_guard_watch(int (*watch_pid)(int pid)) { s_watch_pid = watch_pid; }
 
 /* "name 97%, name 85%, ..." by the passes that found each on a core since the last call, then the
  * raised ones; the read's cost */

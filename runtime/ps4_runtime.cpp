@@ -88,6 +88,9 @@ int ps4k_scePthreadSetaffinity(void* thread, uint64_t mask) __asm__("scePthreadS
 int ps4k_scePthreadGetaffinity(void* thread, uint64_t* mask) __asm__("scePthreadGetaffinity");
 int ps4k_scePthreadSetprio(void* thread, int prio) __asm__("scePthreadSetprio");
 int ps4k_scePthreadGetprio(void* thread, int* prio) __asm__("scePthreadGetprio");
+struct Ps4SchedParam { int sched_priority; };
+int ps4k_scePthreadSetschedparam(void* thread, int policy, const Ps4SchedParam* param) __asm__("scePthreadSetschedparam");
+int ps4k_scePthreadGetschedparam(void* thread, int* policy, Ps4SchedParam* param) __asm__("scePthreadGetschedparam");
 int ps4k_threadId(void) __asm__("pthread_getthreadid_np");   // the kernel's id of the calling thread
 int32_t ps4k_sceKernelGetModuleList(int32_t* handles, size_t count, size_t* available)
     __asm__("sceKernelGetModuleList");
@@ -2142,6 +2145,8 @@ uint64_t ps4_new_thread_cores = 0;  // 0 until the first allocation reads the pr
 // the desktop's loop and wineserver stood). A process whose threads must yield to another's, or win
 // over them, gives its new threads a priority of their own (0: the system's, inherited).
 int ps4_new_thread_priority = 0;
+// (ps4_kit.h) 0: the system's policy, inherited; 3: round robin
+int ps4_new_thread_policy = 0;
 
 }  // extern "C"
 
@@ -2469,6 +2474,8 @@ __attribute__((noinline, disable_tail_calls)) void* ps4_thread_entry(void* raw) 
     ps4k_scePthreadSetaffinity(ps4k_scePthreadSelf(), newThreadCores());
     if (ps4_new_thread_priority)
         ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), ps4_new_thread_priority);
+    if (ps4_new_thread_policy)
+        ps4_kit_set_thread_policy(ps4_new_thread_policy);
     if (ps4_install_signal_stack)
         ps4_install_signal_stack();
     // in the stack dumps (crash.log, hang.log) from the start; a thread that names itself later
@@ -2652,6 +2659,16 @@ void ps4_kit_lazy_stack_stats(ps4_kit_lazy_stack_stats_t* out) {
 }
 void ps4_kit_set_boost_priority(int priority) { g_boostPriority = clampInt(priority, 256, 767); }
 void ps4_kit_set_new_thread_priority(int priority) { ps4_new_thread_priority = priority ? clampInt(priority, 256, 767) : 0; }
+void ps4_kit_set_new_thread_policy(int policy) { ps4_new_thread_policy = policy == 1 || policy == 3 ? policy : 0; }
+// the calling thread's policy (1 first in first out, 3 round robin), its priority kept: 0, or the error
+int ps4_kit_set_thread_policy(int policy) {
+    Ps4SchedParam param{};
+    int old = 0;
+    const int got = ps4k_scePthreadGetschedparam(ps4k_scePthreadSelf(), &old, &param);
+    if (got)
+        return got;
+    return old == policy ? 0 : ps4k_scePthreadSetschedparam(ps4k_scePthreadSelf(), policy, &param);
+}
 void ps4_kit_set_thread_priority(int priority) { ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), clampInt(priority, 256, 767)); }
 int ps4_kit_thread_priority(void) {
     int priority = 0;
