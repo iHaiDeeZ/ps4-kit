@@ -62,6 +62,11 @@ follows the number of draws. What took draws or per-draw work away:
   occlusion-test pass at its first instruction. `scripts/x360/pm4-packets.py ... 5b` finds the function that writes
   the queries' `EVENT_WRITE_ZPD` packets; `xrefs.py calls` walks up to the pass that issues them.
   **Built for Gears of War 2 v00.08 (not measured yet), what it took:**
+  - *The pass's return is not the only switch.* The same AO patch forces Unreal's `GIgnoreAllOcclusionQueries`
+    (Gears of War 2: 0x83123CD0, found as the word the `TOGGLEOCCLUSION` console command flips) to TRUE at both its
+    renderer reads: the scene renderer's gate that calls the test pass, and the view setup that then marks every
+    object "not occluded". Undo all of them, then check `[cp2]`'s occlusion query events in the log before
+    measuring anything (Gears of War 2 v00.08 had 0: only the return was undone).
   - *The tests need the pre-pass.* Unreal issues them right after the depth pre-pass, before the base pass; with the
     pre-pass left out (above) they test against a cleared depth buffer and hide nothing. Culling turns it back on, so
     it only pays off where it hides more draws than the pre-pass adds.
@@ -81,6 +86,19 @@ follows the number of draws. What took draws or per-draw work away:
     spins on GetData with D3DGETDATA_FLUSH) becomes a native function: GetData once, poll the answers, GetData again,
     still not done -> "visible". End the submission at the first draw after a run of queries, so the answers come
     back before the next frame asks.
+
+## More than one controller
+
+The SDK's PS4 input driver opens a DUALSHOCK 4 for each signed-in PS4 user (up to four), and its input system
+numbers pads in the order they connect, so the second pad reaches guest user 1. **But the SDK's XAM has a single
+profile:** users 1-3 read "no such user" everywhere (sign-in state, XUID, name, profile settings, privileges), so
+the game never reads that pad, and a press of START on it can make the game ask for a sign-in that never comes.
+What Gears of War 2 v00.09 added to its SDK patch: a `local_users` option (the upstream SDK's name) that signs in
+profiles of their own for users 1 to N-1 (their own XUID, name and title-settings folder, so player 2 never writes
+over player 1's settings); every XAM user call answering for each of them; the sign-in notification carrying the
+mask of local users; and saves made under the asking user's XUID (content_root/<xuid>/... - the SDK always used the
+first profile's, so a second player's save would have landed on the first one's). With one local player, every pad
+plays as user 0 (the input system's SharedAssignment: any controller in hand works); with more, pad N is user N-1.
 
 ## The game's own threads (flat profiles)
 
