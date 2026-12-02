@@ -90,6 +90,15 @@ None of these files has the pattern. Fresh mappings are not cleared in place. Th
 other thread can see them before they are published. dlmalloc runs with `HAVE_MMAP 0`, so `calloc` always clears its own chunk.
 The pattern lived in the ports' guest-memory managers (SSBU v00.17, TOTK, BOTW), which are outside the runtime core.
 
+## A caller's own thread stack (fixed 2026-12-03)
+
+`__wrap_pthread_create` raised a thread's stack size (to the default stack or `g_minThreadStack`) on the caller's attributes
+even when the caller gave its own stack memory with `pthread_attr_setstack`. The system puts the thread's stack top at the given
+address plus the size, so the new size put it past the caller's mapping and the thread died on its first push (kernel log: SIGILL
+"page fault (user write data, page not present)" at the stack top). Found in AndroidPS4 v00.14, where ART's thread pool workers
+map ~1 MiB stacks of their own. The wrapper now leaves the size of a caller's own stack alone; the heap and lazy stacks already
+skipped such threads. AndroidPS4 works around it in ART (`thread_pool.cc`: stacks of at least 2 MiB on `__ORBIS__`) and can drop that.
+
 ## Left out
 
 - `ps4_fault_count` (Sonic and all others: "fastmem faults seen by Dolphin's handler"). It is Dolphin-specific, and nothing outside

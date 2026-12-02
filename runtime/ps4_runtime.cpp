@@ -2488,13 +2488,22 @@ __attribute__((noinline, disable_tail_calls)) void* ps4_thread_entry(void* raw) 
 }
 
 int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) {
+    // a stack of the caller's own (pthread_attr_setstack) keeps its size: the system puts the thread's stack
+    // top at the given address plus the size, so a larger size puts it past the caller's memory and the
+    // thread dies on its first push (AndroidPS4 v00.14: ART's thread pool workers map ~1 MiB stacks of
+    // their own; SIGILL "page fault (user write data, page not present)" at the stack top)
+    void* givenStack = nullptr;
+    size_t givenSize = 0;
+    const bool callerStack = attr && pthread_attr_getstack(attr, &givenStack, &givenSize) == 0 && givenStack;
     // the stack: at least g_minThreadStack
     pthread_attr_t local;
     bool ownAttr = false;
     size_t stack = 0;
     if (attr) {
         pthread_attr_getstacksize(attr, &stack);
-        if (g_defaultThreadStack && stack == systemDefaultThreadStack() && stack != g_defaultThreadStack)
+        if (callerStack) {
+            // its size stays (above)
+        } else if (g_defaultThreadStack && stack == systemDefaultThreadStack() && stack != g_defaultThreadStack)
             pthread_attr_setstacksize(const_cast<pthread_attr_t*>(attr),
                                       g_defaultThreadStack > g_minThreadStack ? g_defaultThreadStack : g_minThreadStack);
         else if (stack < g_minThreadStack)
@@ -2523,10 +2532,7 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (
     int result = -1;
     auto* wrapped = static_cast<ThreadStart*>(malloc(sizeof(ThreadStart)));
     // the stack from the heap, when asked: the size the code above settled on, a guard page under it
-    // (not when the caller gave a stack of its own)
-    void* givenStack = nullptr;
-    size_t givenSize = 0;
-    const bool callerStack = attr && pthread_attr_getstack(attr, &givenStack, &givenSize) == 0 && givenStack;
+    // (not when the caller gave a stack of its own: callerStack)
     // a very large stack: reserved, backed as it is used (ps4_kit_set_lazy_thread_stacks)
     size_t asked = 0;
     if (attr)
