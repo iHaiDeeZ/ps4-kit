@@ -1,7 +1,7 @@
 From 4f1149aa21847922ccad9ce0118e3130a56b1d35 Mon Sep 17 00:00:00 2001
 From: ps4-kit <ps4-kit@localhost>
 Date: Tue, 24 Nov 2026 17:47:57 +0300
-Subject: [PATCH 34/34] PS4: tessellation - the factor ring at the system's
+Subject: [PATCH 34/35] PS4: tessellation - the factor ring at the system's
  fixed address 0xFF0000000 (the PS4 ignores an app's VGT_TF_MEMORY_BASE: the
  first tessellated draw read 0xff0000000 and the system ended the app,
  vig8-ps4 v00.03), and the offchip ring the PS4's 8 MiB

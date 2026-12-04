@@ -1,7 +1,7 @@
 From 800a280280c6bb7b711af450c6641e1aebfb146b Mon Sep 17 00:00:00 2001
 From: ps4-kit <ps4-kit@localhost>
 Date: Tue, 24 Nov 2026 17:25:25 +0300
-Subject: [PATCH 33/34] PS4: the flight recorder keeps 32 submissions, and
+Subject: [PATCH 33/35] PS4: the flight recorder keeps 32 submissions, and
  every shader's code once in flight/code.bin (vig8-ps4 v00.02 queued 10
  submissions behind the stuck one and the ring of 8 overwrote it; the shader a
  fault came from can now be disassembled)
