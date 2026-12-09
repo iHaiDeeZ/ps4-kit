@@ -168,6 +168,30 @@ function(ps4_kit_link_mesa target)
     target_link_libraries(${target} PRIVATE ${PS4_SYSROOT}/lib/libz.a -lSceVideoOut -lSceSystemService)
 endfunction()
 
+# --- Direct3D 9 (the kit's own small D3D9-on-Vulkan layer) ---------------------------------------
+# gpu/ps4_d3d9.h says what is implemented. Links RADV and the presenter too (ps4_kit_link_mesa).
+# The layer's GLSL shaders are compiled to SPIR-V C arrays in the target's build directory.
+function(ps4_kit_link_d3d9 target)
+    find_program(PS4_GLSLANG glslangValidator HINTS $ENV{HOME}/ps4kit-build/host-tools/bin REQUIRED)
+    set(_dir ${CMAKE_CURRENT_BINARY_DIR}/${target}_d3d9)
+    set(_headers)
+    foreach (shader rhw.vert solid.frag rhw_tex.vert textured.frag)
+        set(_out ${_dir}/${shader}.h)
+        string(REPLACE "." "_" _var ${shader})
+        add_custom_command(
+            OUTPUT ${_out}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${_dir}
+            COMMAND ${PS4_GLSLANG} -V --quiet --vn ${_var} -o ${_out} ${PS4_KIT_DIR}/gpu/d3d9-shaders/${shader}
+            DEPENDS ${PS4_KIT_DIR}/gpu/d3d9-shaders/${shader}
+            VERBATIM)
+        list(APPEND _headers ${_out})
+    endforeach ()
+    target_sources(${target} PRIVATE ${PS4_KIT_DIR}/gpu/ps4_d3d9.cpp ${_headers})
+    target_include_directories(${target} PRIVATE ${_dir})
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    ps4_kit_link_mesa(${target})
+endfunction()
+
 # --- Direct3D 12 (vkd3d on RADV) ---------------------------------------------------------------
 # Built by gpu/build-vkd3d.sh. A D3D12 port's code gets vkd3d's headers through include/d3d (<d3d12.h>,
 # <dxgi1_4.h>, <d3dcompiler.h>, ...: gpu/ps4_d3d12.h says what is there and what isn't), and the target
