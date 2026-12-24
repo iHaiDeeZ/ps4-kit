@@ -243,6 +243,11 @@ __attribute__((noreturn)) void ps4_kit_exit(int status);
 // teardown. For a local process of the app (sceSystemServiceAddLocalProcess), whose exit must not
 // close the app under the others. Default 0.
 void ps4_kit_set_exit_ends_process_only(int on);
+// exit() and a return from main call the hook first, with the status and the address exit() was
+// called from: for an app that runs other programs inside itself and wants to go back to its own
+// screen when one of them calls exit(). The hook need not return; if it does, or calls exit()
+// itself, the app closes as above. ps4_kit_exit never calls it. NULL: no hook (the default).
+void ps4_kit_set_exit_hook(void (*hook)(int status, void* caller));
 
 // --- Hooks the runtime calls (weak: each is optional) ------------------------------------------
 //

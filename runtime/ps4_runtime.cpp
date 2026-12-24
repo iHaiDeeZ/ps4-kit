@@ -2956,7 +2956,20 @@ __attribute__((noreturn)) void ps4_kit_exit(int status) {
     _exit(status);  // the shell never came: end without the teardown
 }
 
+// An app that runs other programs inside itself (AndroidPS4: an Android game whose runtime calls
+// exit(1) when it cannot start) hears of exit() first: the status and the address exit() was
+// called from. The hook may not return (it puts the app back on its own screen); when it does,
+// or exit() is called from inside it, the app closes as usual. ps4_kit_exit itself never calls it.
+static void (*volatile g_exitHook)(int, void*) = nullptr;
+static __thread int g_inExitHook = 0;
+void ps4_kit_set_exit_hook(void (*hook)(int status, void* caller)) { g_exitHook = hook; }
+
 void __wrap_exit(int status) {
+    void (*hook)(int, void*) = g_exitHook;
+    if (hook && !g_inExitHook) {
+        g_inExitHook = 1;
+        hook(status, __builtin_return_address(0));
+    }
     ps4_kit_exit(status);
     __builtin_unreachable();
 }
