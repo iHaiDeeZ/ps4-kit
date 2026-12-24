@@ -3,11 +3,11 @@
 // written anew here: buffer banks with retired swapchains, B8G8R8A8, storage images, vblank waits, flip_pending.
 // docs/merge-notes/wsi.md says which behavior came from where.
 //
-// RADV (the GNM build) is linked into the executable and has no WSI. This file adds VK_EXT_headless_surface and
-// VK_KHR_swapchain on top of it: the swapchain images are linear R8G8B8A8 or B8G8R8A8 images in host-visible memory
-// (GPU address = CPU address on the PS4), registered as VideoOut buffers, and presenting queues a VideoOut flip behind
-// the GPU work submitted so far (ac_ps4_submit_flip in the Mesa winsys). Apps reach all of it through
-// ps4kit::vk_get_instance_proc_addr().
+// RADV (the GNM build) is linked into the executable and has no WSI. This file adds VK_EXT_headless_surface,
+// VK_KHR_swapchain and VK_KHR_swapchain_mutable_format on top of it: the swapchain images are linear R8G8B8A8 or
+// B8G8R8A8 images in host-visible memory (GPU address = CPU address on the PS4), registered as VideoOut buffers, and
+// presenting queues a VideoOut flip behind the GPU work submitted so far (ac_ps4_submit_flip in the Mesa winsys). Apps
+// reach all of it through ps4kit::vk_get_instance_proc_addr().
 //
 // Semaphores: there is one in-order queue, and on the PS4 a submit that waits for or signals a binary semaphore with
 // no other work loses the device (Crema, Resonance). The acquire semaphore is never signalled here (the image is off
@@ -312,14 +312,16 @@ VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevi
     std::vector<VkExtensionProperties> list(n);
     real(physical, nullptr, &n, list.data());
     list.resize(n);
-    return append_extensions(list, {{VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70}}, count, props);
+    return append_extensions(
+        list, {{VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70}, {VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME, 1}}, count, props);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                                             const VkAllocationCallbacks* alloc, VkDevice* device) {
     auto real = instance_fn<PFN_vkCreateDevice>("vkCreateDevice");
     VkDeviceCreateInfo copy = *info;
-    auto names = without(info->enabledExtensionCount, info->ppEnabledExtensionNames, {VK_KHR_SWAPCHAIN_EXTENSION_NAME});
+    auto names = without(info->enabledExtensionCount, info->ppEnabledExtensionNames,
+                         {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME});
     copy.enabledExtensionCount = uint32_t(names.size());
     copy.ppEnabledExtensionNames = names.data();
     copy.enabledLayerCount = 0;
@@ -520,6 +522,33 @@ uint32_t readback_type(uint32_t bits, bool* coherent) {
     return UINT32_MAX;
 }
 
+// VK_KHR_swapchain_mutable_format: the images are made UNORM and can be viewed as sRGB too, plus as whatever else the
+// app lists. Without it Zink (OpenGL) replaces the swapchain's image by one of its own at the first sRGB blit to the
+// window and crashes (Portal 2 v00.03).
+struct ViewFormats {
+    std::vector<VkFormat> formats;
+    VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    ViewFormats(const VkSwapchainCreateInfoKHR* info, bool bgra) {
+        if (!(info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) return;
+        if (bgra) formats = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+        else formats = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+        for (auto p = static_cast<const VkBaseInStructure*>(info->pNext); p; p = p->pNext) {
+            if (p->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) continue;
+            const auto asked = reinterpret_cast<const VkImageFormatListCreateInfo*>(p);
+            for (uint32_t k = 0; k < asked->viewFormatCount; k++)
+                if (std::find(formats.begin(), formats.end(), asked->pViewFormats[k]) == formats.end())
+                    formats.push_back(asked->pViewFormats[k]);
+        }
+        list.viewFormatCount = uint32_t(formats.size());
+        list.pViewFormats = formats.data();
+    }
+    void apply(VkImageCreateInfo* ici) const {
+        if (formats.empty()) return;
+        ici->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        ici->pNext = &list;
+    }
+};
+
 // A window mode swapchain (g_lock held): images of the size asked for, nothing of VideoOut's.
 VkResult create_window_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info, VkSwapchainKHR* swapchain) {
     auto sc = new Swapchain();
@@ -542,6 +571,7 @@ VkResult create_window_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR
     VkImageUsageFlags usage = info->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !linear_storage(g_physical, sc->format))
         usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT);
+    const ViewFormats views(info, bgra);
     for (uint32_t k = 0; k < sc->image_count; k++) {
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;
@@ -553,6 +583,7 @@ VkResult create_window_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR
         ici.tiling = VK_IMAGE_TILING_LINEAR;
         ici.usage = usage;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        views.apply(&ici);
         VkResult r = create_image(device, &ici, nullptr, &sc->images[k]);
         if (r != VK_SUCCESS) {
             log("ps4kit/wsi: window image %ux%u: vkCreateImage failed: %d", sc->width, sc->height, int(r));
@@ -592,9 +623,9 @@ VkResult create_window_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* info,
                                                   const VkAllocationCallbacks*, VkSwapchainKHR* swapchain) {
-    step("wsi: CreateSwapchainKHR %u images %ux%u format %d mode %d usage %#x", info->minImageCount,
+    step("wsi: CreateSwapchainKHR %u images %ux%u format %d mode %d usage %#x flags %#x", info->minImageCount,
          info->imageExtent.width, info->imageExtent.height, int(info->imageFormat), int(info->presentMode),
-         unsigned(info->imageUsage));
+         unsigned(info->imageUsage), unsigned(info->flags));
     std::lock_guard lk(g_lock);
     if (g_window_present.load()) return create_window_swapchain(device, info, swapchain);
     if (!open_video_out()) return VK_ERROR_INITIALIZATION_FAILED;
@@ -624,6 +655,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
     }
     void* addresses[kMaxImages]{};
     uint32_t pitch = kScreenWidth;
+    const ViewFormats views(info, bgra);
     for (uint32_t k = 0; k < sc->image_count; k++) {
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;
@@ -635,6 +667,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
         ici.tiling = VK_IMAGE_TILING_LINEAR;
         ici.usage = usage;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        views.apply(&ici);
         step("wsi: image %u: vkCreateImage", k);
         VkResult r = create_image(device, &ici, nullptr, &sc->images[k]);
         if (r != VK_SUCCESS && (ici.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {

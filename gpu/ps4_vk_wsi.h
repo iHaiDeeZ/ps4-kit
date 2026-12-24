@@ -7,6 +7,7 @@
 //
 // What an app must know:
 // - The screen is 1920x1080 (the system scales it for a 720p TV). Formats: R8G8B8A8_UNORM or B8G8R8A8_UNORM.
+//   VK_KHR_swapchain_mutable_format is there: ask for it to view the images as sRGB (Zink and DXVK do by themselves).
 // - Binary semaphores are dropped from every submit (they lose the device on the PS4); timeline semaphores are kept.
 //   There is one in-order queue, so the acquire/present semaphores aren't needed for ordering.
 // - VideoOut buffer slots 0-11 belong to the swapchains; 12-15 are free for the app's own screens (a launcher or boot

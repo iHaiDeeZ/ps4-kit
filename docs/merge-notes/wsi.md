@@ -87,7 +87,9 @@ Caveats for whoever decides the kit's license:
 - **The flip event's data** (likely the flipArg) instead of a `sceVideoOutGetFlipStatus` call after each wakeup.
 - **VK_KHR_present_id / present_wait** mapped onto flip numbers: a standard pacing API for apps; easy on top of
   `shown_by`, but no port asks for it.
-- **SRGB and MUTABLE_FORMAT swapchains**; screen size from `sceVideoOutGetResolutionStatus` instead of fixed 1080p.
+- **SRGB swapchains** as a surface format of their own (MUTABLE_FORMAT, sRGB views of the UNORM images, is in since
+  Portal 2 v00.04: Zink crashed without it at an sRGB blit to the window); screen size from
+  `sceVideoOutGetResolutionStatus` instead of fixed 1080p.
 
 ## Open questions
 
