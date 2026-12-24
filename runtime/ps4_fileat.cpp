@@ -7,8 +7,8 @@
 // create_directories ("Function not implemented").
 // With the linker's --wrap (ps4-kit.cmake) a name relative to a directory descriptor is resolved
 // against the path that descriptor was opened on (open and openat remember each directory's until
-// it's closed), and stat, lstat, open, unlink, rmdir, mkdir, rename, access, chmod and utimes,
-// which the kernel has, do the work.
+// it's closed; dup and dup2 hand it on to the copy), and stat, lstat, open, unlink, rmdir, mkdir,
+// rename, access, chmod and utimes, which the kernel has, do the work.
 //
 // The path functions themselves (open, close, stat, lstat, mkdir, rmdir, unlink, rename, access) are
 // wrapped here as well: the network shares under /net (ps4_netfs.cpp) are answered from them, and
@@ -85,6 +85,8 @@ int __real_unlink(const char* path);
 int __real_rename(const char* from, const char* to);
 int __real_access(const char* path, int mode);
 int __real_chdir(const char* path);
+int __real_dup(int fd);
+int __real_dup2(int from, int to);
 }
 
 namespace {
@@ -732,6 +734,41 @@ extern "C" void ps4_fileat_closed(int fd) {
     std::lock_guard lock(d.lock);
     if (d.paths.erase(fd))
         s_count--;
+}
+
+// A copy of a descriptor (dup, dup2, fcntl F_DUPFD) names the same directory: `to` now stands for
+// what `from` does. .NET for Android's runtime duplicates the descriptor of the app's library
+// folder and asks for every assembly relative to the copy: Streets of Rage 4 (AndroidPS4 v01.56)
+// found none ("Bad file descriptor") and aborted. dup and dup2 are wrapped below; a port tells
+// about its fcntl(F_DUPFD) copies itself (fcntl isn't wrapped here: ports wrap it themselves).
+extern "C" void ps4_fileat_duplicated(int from, int to) {
+    if (to < 0 || from == to || s_count.load(std::memory_order_relaxed) == 0)
+        return;
+    Dirs& d = dirs();
+    std::lock_guard lock(d.lock);
+    const auto it = d.paths.find(from);
+    if (it == d.paths.end()) {
+        // not a directory: whatever `to` named before (dup2 closed it) is gone
+        if (d.paths.erase(to))
+            s_count--;
+        return;
+    }
+    std::string path = it->second;  // (a copy: the insert may move the map's entries)
+    if (d.paths.insert_or_assign(to, std::move(path)).second)
+        s_count++;
+}
+
+extern "C" int __wrap_dup(int fd) {
+    const int copy = __real_dup(fd);
+    ps4_fileat_duplicated(fd, copy);
+    return copy;
+}
+
+extern "C" int __wrap_dup2(int from, int to) {
+    const int result = __real_dup2(from, to);
+    if (result >= 0)
+        ps4_fileat_duplicated(from, to);
+    return result;
 }
 
 // mkdirat, renameat, faccessat and readlinkat are defined outright rather than wrapped: no system

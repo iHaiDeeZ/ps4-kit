@@ -55,6 +55,10 @@ int ps4_netfs_stat(const char* path, struct stat* st);  // 0, or -1 with errno
 // relative to fd resolve / fd no longer names a directory (call before the real close).
 void ps4_fileat_opened(int fd, const char* path);
 void ps4_fileat_closed(int fd);
+// `to` is now a copy of `from` (dup and dup2 are wrapped and call this themselves): when `from` is
+// a directory, names relative to `to` resolve as well. For a port's own fcntl(fd, F_DUPFD, ...)
+// copies; a failed call's -1 may be passed as `to`.
+void ps4_fileat_duplicated(int from, int to);
 
 // Writes path absolute (relative names are the working directory's) and tidied - ".", "..", "//"
 // and a trailing "/" taken out by name, as the PS4's file systems have no links - into out.

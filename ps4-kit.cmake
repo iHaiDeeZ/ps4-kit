@@ -115,11 +115,12 @@ endforeach ()
 #  Paths (ps4_fileat.cpp): the *at functions, getcwd/chdir/fchdir, realpath, readlink and statvfs are
 #    ENOSYS stubs or broken in the C library (Boost.Filesystem and libc++'s std::filesystem use them);
 #    every path is made absolute with ".." removed by name (a ".." in SSBU's save path lost saves).
+#    dup/dup2: a copy of a directory descriptor names the same directory for the *at functions.
 #  The reads: /net SMB/NFS shares (ps4_netfs.cpp).
 set(PS4_KIT_APP_WRAPS exit munmap mprotect sceKernelMunmap sceKernelMprotect sceKernelMtypeprotect getaddrinfo
     open close stat lstat mkdir rmdir unlink rename access getcwd chdir fchdir
     fstatat openat unlinkat fchmodat utimensat realpath readlink
-    statvfs fstatvfs)
+    statvfs fstatvfs dup dup2)
 if (PS4_KIT_NETFS)
     list(APPEND PS4_KIT_APP_WRAPS read _read readv _readv pread lseek fstat getdents)
 endif ()
