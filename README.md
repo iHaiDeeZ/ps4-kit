@@ -27,7 +27,7 @@ toolchain. It uses no official Sony SDK.
 
   Every diagnostic can be switched off.
 - **Vulkan:** Mesa 26.0.8 with RADV on the PS4's GPU (GCN 1.1, Liverpool), carried as a series of
-  35 PS4 patches, plus a Vulkan swapchain on VideoOut.
+  36 PS4 patches, plus a Vulkan swapchain on VideoOut.
 - **Direct3D:**
   - Direct3D 12 through vkd3d, with a DXGI swap chain on VideoOut.
   - `D3DCompile`, backed by bytecode from Microsoft's compiler.
@@ -127,6 +127,9 @@ changing it or porting onto it.
   - `runtime/ps4_stdio.cpp` wraps every stdio output call in one recursive lock. Ports must keep
     these wraps, and must not print through `*_unlocked` calls from several threads.
   - The `snprintf` family writes to a stack-local `FILE` and does not take the lock.
+- **All 8 render backends (Mesa patch 0036) are not measured yet.** Before it, the raster setup reached
+  4 of them. `RADV_PS4_RASTER=0` brings the old setup back; see
+  [`docs/raster-setup.md`](docs/raster-setup.md).
 - **Scheduling is strictly by priority.**
   - Priorities run from 256 (highest) to 767 (lowest); the default is 700.
   - Threads of the same priority get no time slices: a busy thread keeps its core until it blocks.

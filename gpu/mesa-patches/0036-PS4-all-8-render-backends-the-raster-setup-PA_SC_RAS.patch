@@ -1,0 +1,41 @@
+From a5e5bccc6dc3b1da5ce8185ac8f355f841489934 Mon Sep 17 00:00:00 2001
+From: ShiroKlein <23220202+iHaiDeeZ@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:15:01 +0300
+Subject: [PATCH 36/36] PS4: all 8 render backends - the raster setup
+ (PA_SC_RASTER_CONFIG) was Bonaire's 0x16000012, which reaches 4 of them; now
+ 0x2a00161a, as the PS4 Linux drivers have it. RADV_PS4_RASTER=0: the old
+ value
+
+Not measured, and no console has drawn a picture with it yet (the same change is in WinePS4 v01.52).
+---
+ src/amd/common/ac_gpu_info.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 965a623..0615fbb 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -2179,6 +2179,20 @@ void ac_get_raster_config(const struct radeon_info *info, uint32_t *raster_confi
+       break;
+    }
+ 
++#ifdef __PS4__
++   /* The PS4 (Liverpool) is described as a Bonaire, but has 4 render backends per shader engine, not 2.
++    * Bonaire's map (PKR_MAP 0) sends every tile of an engine to its first packer: half the render
++    * backends never draw. This is the value the PS4 Linux drivers use (fail0verflow's, and the Mesa
++    * forks after it). RADV_PS4_RASTER=0: Bonaire's, as before. */
++   {
++      const char *mode = getenv("RADV_PS4_RASTER");
++      if (info->family == CHIP_BONAIRE && !(mode && !strcmp(mode, "0"))) {
++         raster_config = 0x2a00161a;
++         raster_config_1 = 0x00000000;
++      }
++   }
++#endif
++
+    /* drm/radeon on Kaveri is buggy, so disable 1 RB to work around it.
+     * This decreases performance by up to 50% when the RB is the bottleneck.
+     */
+-- 
+2.53.0
+
