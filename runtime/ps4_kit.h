@@ -91,6 +91,11 @@ typedef struct ps4_kit_heap_options {
     // its program processes, 64 MiB more at a time) keeps it small: a direct mapping takes all of its
     // size from the app's direct memory at once, used or not.
     size_t overflow_direct_max;
+    // 0 (the default): a new direct overflow heap needs one free run that holds it and overflow_direct_reserve.
+    // Otherwise the reserve is counted over all of the free direct memory, and as a last resort, before an allocation
+    // fails, a heap of 16 MiB (or what the allocation needs) may take it down to this. A refusal is tried again after
+    // 2 s. (WinePS4: a game's shader compiler got no memory with 347 MiB free, the largest run of it 136 MiB.)
+    size_t overflow_direct_last;
 } ps4_kit_heap_options;
 
 // Optional, defined by the app. Not declared weak here: an app's definition after this declaration
@@ -137,6 +142,11 @@ size_t ps4_heap_in_use_mib(int* overflow_heaps);
 // (a thread dump's: which thread was inside when everything stood still).
 int ps4_heap_depth(void);
 int ps4_stdio_depth(void);
+// For a signal handler that parks or ends the thread it runs on (a program's SuspendThread, a stop-the-world
+// garbage collector, a thread killed from outside): 1 if the thread is in the heap or in stdio now, where it may
+// hold a lock every other thread needs. The signal (1 to 63) is then kept and sent to the thread again as it
+// leaves; the handler returns at once. 0: go on. Only on the thread itself, async-signal-safe.
+int ps4_hold_signal(int sig);
 // Call every ~5 s (a monitor thread): overflow heaps empty for two calls give their direct memory
 // back; every 12th call also writes the heap profile when it is on.
 void ps4_heap_trim(void);

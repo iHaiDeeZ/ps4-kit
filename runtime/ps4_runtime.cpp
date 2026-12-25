@@ -43,7 +43,9 @@
 #include <memory>
 #include <thread>
 
+#include "ps4_held_signals.h"
 #include "ps4_kit.h"
+#include "ps4_overflow_plan.h"
 
 // Declared by hand, under ps4k_ names bound to the kernel's symbols: the toolchain headers give
 // some of these the wrong (or no) prototypes, and a header that declares them differently can then
@@ -156,7 +158,7 @@ const int32_t MAP_FIXED_FLAG = 0x10;
 
 constexpr int MAX_ARENAS_CAP = 64;
 constexpr int MAX_BIG_ARENAS_CAP = 32;
-constexpr int MAX_OVERFLOW_CAP = 8;
+constexpr int MAX_OVERFLOW_CAP = 16;
 
 constinit ps4_kit_heap_options g_opt = {
     "ps4",                      // log_tag
@@ -177,6 +179,7 @@ constinit ps4_kit_heap_options g_opt = {
     0,                          // regular_only
     64 * MB,                    // regular_max
     512 * MB,                   // overflow_direct_max
+    0,                          // overflow_direct_last
 };
 // The kernel's names for our mappings (shown in its memory listings), from the log tag.
 char g_nameHeap[32] = "ps4 heap";
@@ -577,6 +580,8 @@ constinit std::atomic<bool> g_overflowClosing[MAX_OVERFLOW_CAP];
 int g_overflowEmptyTicks[MAX_OVERFLOW_CAP] = {};
 int g_overflowCount = 0;  // slots ever used (atomic accesses)
 bool g_overflowExhausted = false;
+uint64_t g_overflowRefusedAt = 0;  // when (sceKernelGetProcessTime, us): overflow_direct_last tries again after 2 s
+size_t g_overflowRefusedWant = 0;  // the smallest request refused since: with overflow_direct_last a smaller one is tried
 // Held while a heap is added (~16 ms) or released. Threads that run out meanwhile wait on it and
 // then use the new heap: returning nothing failed the allocations of every thread that ran out at
 // the same time (Breath of the Wild in Crema 3.32).
@@ -643,6 +648,8 @@ bool addRegularOverflowHeap(int slot, int count) {
 }
 
 bool addOverflowHeap(int seen) {
+    if (t_want > static_cast<size_t>(1) << 40)  // (malloc(-1): no heap could hold it, and its size would wrap)
+        return false;
     g_overflowLock.lock();
     const int count = __atomic_load_n(&g_overflowCount, __ATOMIC_ACQUIRE);
     int slot = -1;
@@ -652,29 +659,37 @@ bool addOverflowHeap(int seen) {
     if (slot < 0 && count < g_opt.max_overflow_heaps)
         slot = count;
     bool added = count != seen;  // another thread added one meanwhile: try that first
+    if (g_overflowExhausted && g_opt.overflow_direct_last && !g_opt.regular_only &&
+        (t_want < g_overflowRefusedWant || ps4k_sceKernelGetProcessTime() - g_overflowRefusedAt >= 2000000))
+        g_overflowExhausted = false;  // (a smaller request, or memory given back since by this program or another)
     if (!added && slot >= 0 && !g_overflowExhausted && g_opt.regular_only) {
         if (!(added = addRegularOverflowHeap(slot, count))) {
             g_overflowExhausted = true;
             heapLog("heap: heaps full and no regular flexible memory for another overflow heap\n");
         }
     } else if (!added && slot >= 0 && !g_overflowExhausted) {
-        // (overflow_direct_max and 3/4, 1/2, 1/4 of it; 16 MiB at least, and at least what did not fit)
-        const size_t top = g_opt.overflow_direct_max < 16 * MB ? 16 * MB : g_opt.overflow_direct_max;
-        const size_t need = (t_want + MB + 2 * MB - 1) & ~(2 * MB - 1);
-        size_t sizes[] = {top, top / 4 * 3, top / 2, top / 4};
-        for (size_t& size : sizes) {
-            size = (size + 2 * MB - 1) & ~(2 * MB - 1);
-            if (size < 16 * MB) size = 16 * MB;
-            if (size < need) size = need;
-        }
+        size_t sizes[ps4kit::OVERFLOW_TRIES];
+        ps4kit::overflowSizes(g_opt.overflow_direct_max, t_want, sizes);
         size_t largest = 0;
-        for (size_t size : sizes) {
+        uint64_t total = 0;
+        bool count_free = g_opt.overflow_direct_last != 0;  // (once, and again after an attempt that failed)
+        for (int i = 0; i < ps4kit::OVERFLOW_TRIES; i++) {
+            const size_t size = sizes[i];
             off_t largestStart = 0;
             largest = 0;
             ps4k_sceKernelAvailableDirectMemorySize(0, ps4k_sceKernelGetDirectMemorySize(), 2 * MB, &largestStart,
                                                     &largest);
-            if (largest < size + g_opt.overflow_direct_reserve)
+            if (count_free)
+                total = ps4kit::totalFreeRuns(ps4k_sceKernelGetDirectMemorySize(), [](int64_t lo, int64_t hi, int64_t* start, size_t* run) {
+                    off_t at = 0;
+                    const bool ok = ps4k_sceKernelAvailableDirectMemorySize(lo, hi, 0x4000, &at, run) == 0;
+                    *start = at;
+                    return ok;
+                });
+            count_free = false;
+            if (!ps4kit::overflowFits(i, size, largest, total, g_opt.overflow_direct_reserve, g_opt.overflow_direct_last))
                 continue;
+            count_free = g_opt.overflow_direct_last != 0;
             off_t phys = 0;
             if (ps4k_sceKernelAllocateDirectMemory(0, ps4k_sceKernelGetDirectMemorySize(), size, 2 * MB, 0, &phys) != 0)
                 continue;
@@ -707,13 +722,23 @@ bool addOverflowHeap(int seen) {
                     "direct block was %zu MiB), for %s(%zu) from elf 0x%llx\n",
                     slot + 1, g_opt.max_overflow_heaps, size / MB, base, largest / MB, t_op, t_want, elf(t_caller));
             added = true;
+            g_overflowRefusedAt = 0;
             break;
         }
         if (!added) {
+            const bool first = !g_overflowRefusedAt;
+            g_overflowRefusedWant = first || t_want < g_overflowRefusedWant ? t_want : g_overflowRefusedWant;
             g_overflowExhausted = true;
-            heapLog("heap: heaps full and no direct memory to spare for another overflow heap (largest free "
-                    "block %zu MiB), for %s(%zu) from elf 0x%llx\n",
-                    largest / MB, t_op, t_want, elf(t_caller));
+            g_overflowRefusedAt = ps4k_sceKernelGetProcessTime();
+            if (!g_opt.overflow_direct_last)
+                heapLog("heap: heaps full and no direct memory to spare for another overflow heap (largest free "
+                        "block %zu MiB), for %s(%zu) from elf 0x%llx\n",
+                        largest / MB, t_op, t_want, elf(t_caller));
+            else if (first)  // (not again at each retry)
+                heapLog("heap: heaps full and no direct memory to spare for another overflow heap (largest free "
+                        "block %zu MiB, %llu MiB in all), for %s(%zu) from elf 0x%llx\n",
+                        largest / MB, static_cast<unsigned long long>(total / MB), t_op, t_want,
+                        elf(t_caller));
         }
     }
     g_overflowLock.unlock();
@@ -1003,6 +1028,7 @@ void trimOverflowHeaps() {
             if (g_overflowPhys[i] != -1)  // (-1: regular flexible memory, gone with the unmap)
                 ps4k_sceKernelReleaseDirectMemory(g_overflowPhys[i], size);
             g_overflowExhausted = false;
+            g_overflowRefusedAt = 0;
             heapLog("heap: overflow heap %d empty: its %zu MiB of %s memory given back\n", i + 1, size / MB,
                     g_overflowPhys[i] != -1 ? "direct" : "regular flexible");
         }
@@ -1316,7 +1342,12 @@ void ps4_heap_error(void* msp, void* chunk, int corruption) {
 __attribute__((tls_model("initial-exec"))) thread_local int t_heapDepth = 0;
 struct HeapDepth {
     HeapDepth() { t_heapDepth++; }
-    ~HeapDepth() { t_heapDepth--; }
+    ~HeapDepth() noexcept(false) { // (a held signal may end the thread here: pthread_exit unwinds through this)
+        t_heapDepth--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); // (a signal from here on isn't kept)
+        if (t_heapDepth == 0 && ps4rt_held_signals) [[unlikely]]
+            ps4rt_send_held_signals();
+    }
 };
 
 int ps4_heap_depth(void) { return t_heapDepth; }

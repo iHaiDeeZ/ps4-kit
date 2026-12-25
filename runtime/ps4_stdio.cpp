@@ -16,6 +16,12 @@
 #include <stdio.h>
 
 #include <pthread.h>
+#include <signal.h>
+
+#include "ps4_kit.h"
+#include "ps4_held_signals.h"
+
+__attribute__((tls_model("initial-exec"))) __thread volatile uint64_t ps4rt_held_signals = 0;
 
 namespace {
 pthread_mutex_t g_stdio;
@@ -41,14 +47,35 @@ struct Hold {
         pthread_once(&g_once, init);
         pthread_mutex_lock(&g_stdio);
     }
-    ~Hold() {
+    ~Hold() noexcept(false) { // (a held signal may end the thread here: pthread_exit unwinds through this)
         pthread_mutex_unlock(&g_stdio);
         t_depth--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); // (a signal from here on isn't kept)
+        if (t_depth == 0 && ps4rt_held_signals) [[unlikely]]
+            ps4rt_send_held_signals();
     }
 };
 } // namespace
 
 extern "C" int ps4_stdio_depth(void) { return t_depth; }
+
+// Signals whose handler found the thread in the heap or in stdio (ps4_kit.h). WinePS4: a thread suspended or
+// ended by a signal there kept the lock, and every thread that allocated or printed after it stood still.
+extern "C" int ps4_hold_signal(int sig) {
+    if (sig <= 0 || sig > 63 || (!t_depth && !ps4_heap_depth()))
+        return 0;
+    __atomic_fetch_or(&ps4rt_held_signals, 1ull << sig, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
+void ps4rt_send_held_signals() {
+    if (t_depth || ps4_heap_depth())
+        return; // (the heap prints and stdio allocates: the outer one sends them)
+    const uint64_t held = __atomic_exchange_n(&ps4rt_held_signals, 0, __ATOMIC_SEQ_CST);
+    for (int sig = 1; sig < 64; sig++)
+        if (held & (1ull << sig))
+            pthread_kill(pthread_self(), sig);
+}
 
 extern "C" {
 int __real_vfprintf(FILE* f, const char* fmt, va_list ap);

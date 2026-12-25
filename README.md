@@ -127,6 +127,9 @@ changing it or porting onto it.
   - `runtime/ps4_stdio.cpp` wraps every stdio output call in one recursive lock. Ports must keep
     these wraps, and must not print through `*_unlocked` calls from several threads.
   - The `snprintf` family writes to a stack-local `FILE` and does not take the lock.
+- **A signal handler that parks or ends its thread** (a suspended or killed guest thread) asks `ps4_hold_signal(sig)`
+  first: inside the heap or stdio the thread may hold a lock of the whole process. The signal is then sent again as the
+  thread leaves. Host test: `tests/signals`.
 - **All 8 render backends (Mesa patch 0036) are not measured yet.** Before it, the raster setup reached
   4 of them. `RADV_PS4_RASTER=0` brings the old setup back; see
   [`docs/raster-setup.md`](docs/raster-setup.md).
