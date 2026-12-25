@@ -104,7 +104,12 @@ struct Swapchain {
     ps4kit_window_frame frames[kMaxImages]{};
 };
 
+// RADV's functions are asked for through the newest live instance. A process can have several (Wine makes one to list
+// the GPUs, DXVK one for each DXGI factory): when the newest goes, another takes its place, or the next
+// vkCreateDevice of an older one would read the freed one's dispatch table.
 VkInstance g_instance = VK_NULL_HANDLE;
+std::mutex g_instance_lock;
+std::vector<VkInstance> g_live_instances;
 template <typename T>
 T device_fn_early(VkDevice device, const char* name) {
     return reinterpret_cast<T>(vk_common_GetDeviceProcAddr(device, name));
@@ -215,6 +220,7 @@ T device_fn(VkDevice device, const char* name) {
 
 template <typename T>
 T instance_fn(const char* name) {
+    std::lock_guard lk(g_instance_lock);
     return reinterpret_cast<T>(vk_icdGetInstanceProcAddr(g_instance, name));
 }
 
@@ -322,9 +328,25 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, 
     copy.enabledLayerCount = 0;
     copy.ppEnabledLayerNames = nullptr;
     VkResult r = real(&copy, alloc, instance);
-    if (r == VK_SUCCESS) g_instance = *instance;
+    if (r == VK_SUCCESS) {
+        std::lock_guard lk(g_instance_lock);
+        g_live_instances.push_back(*instance);
+        g_instance = *instance;
+    }
     log("ps4kit/wsi: vkCreateInstance = %d", int(r));
     return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance instance, const VkAllocationCallbacks* alloc) {
+    if (!instance) return;
+    auto real = reinterpret_cast<PFN_vkDestroyInstance>(vk_icdGetInstanceProcAddr(instance, "vkDestroyInstance"));
+    {
+        std::lock_guard lk(g_instance_lock);
+        g_live_instances.erase(std::remove(g_live_instances.begin(), g_live_instances.end(), instance),
+                               g_live_instances.end());
+        if (g_instance == instance) g_instance = g_live_instances.empty() ? VK_NULL_HANDLE : g_live_instances.back();
+    }
+    real(instance, alloc);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice physical, const char* layer,
@@ -1290,6 +1312,7 @@ PFN_vkVoidFunction intercept(const char* name) {
     PS4KIT_WSI_ENTRY(EnumerateInstanceLayerProperties);
     PS4KIT_WSI_ENTRY(EnumerateDeviceLayerProperties);
     PS4KIT_WSI_ENTRY(CreateInstance);
+    PS4KIT_WSI_ENTRY(DestroyInstance);
     PS4KIT_WSI_ENTRY(EnumerateDeviceExtensionProperties);
     PS4KIT_WSI_ENTRY(CreateDevice);
     PS4KIT_WSI_ENTRY(DestroyDevice);
