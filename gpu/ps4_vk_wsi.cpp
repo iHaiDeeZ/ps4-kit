@@ -22,12 +22,16 @@
 #include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
 
+#include <pthread.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <iterator>
 #include <mutex>
@@ -42,6 +46,9 @@ extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_common_GetDeviceProcAddr(
 // Mesa's ac_ps4_drm.c (gpu/mesa-patches): queues a VideoOut flip behind the submitted GPU work (GPU-side flip).
 // Weak: with a Mesa without it, presents fall back to a CPU wait and a CPU flip.
 extern "C" int ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg) __attribute__((weak));
+// Mesa's ac_ps4_drm.c: the GPU's busy time so far, from the clock it writes as it reaches each submission and as it
+// has finished it (overlaps counted once), in ticks of 100 MHz
+extern "C" void ac_ps4_get_gpu_busy(uint64_t* busy_ticks, uint64_t* span_ticks) __attribute__((weak));
 // runtime/ps4_crashlog.cpp; weak so this file also links without it
 extern "C" void ps4_boot_trace(const char* stage) __attribute__((weak));
 
@@ -89,6 +96,12 @@ struct Swapchain {
     uint32_t width = kScreenWidth, height = kScreenHeight;
     uint32_t row_bytes = 0;
     uint8_t* pixels[kMaxImages]{};
+    // set_window_frames: the frames handed over on the frame thread
+    bool vsync = false;
+    VkFence done[kMaxImages]{};     // signalled when the GPU has drawn the image's frame
+    bool busy[kMaxImages]{};        // (g_frames.lock) queued or being handed over
+    std::atomic<VkResult> lost{VK_SUCCESS};  // what a wait for the GPU failed with, for the next present
+    ps4kit_window_frame frames[kMaxImages]{};
 };
 
 VkInstance g_instance = VK_NULL_HANDLE;
@@ -148,6 +161,17 @@ std::atomic<bool> g_stats_log{true};
 std::atomic<bool> g_force_vsync{false};
 std::atomic<WindowPresent> g_window_present{nullptr};
 void (*g_window_present_c)(unsigned long long, const void*, unsigned, unsigned, unsigned, int) = nullptr;
+std::atomic<WindowFrameBegin> g_frame_begin{nullptr};
+std::atomic<WindowFrameShow> g_frame_show{nullptr};
+
+// The frame thread's queue. Never destroyed: a condition variable's destructor waits for the thread at exit.
+struct WindowFrames {
+    std::mutex lock;
+    std::condition_variable queued, handed_over;
+    std::deque<std::pair<Swapchain*, uint32_t>> frames;
+    std::atomic<int> thread{0};  // 0 not started yet, 1 running, -1 couldn't start
+};
+WindowFrames& g_frames = *new WindowFrames;
 
 void emit(const char* line) {
     if (auto hook = g_log_hook.load(std::memory_order_relaxed))
@@ -462,7 +486,9 @@ void free_images(Swapchain* sc) {
     if (sc->device) {  // (a parked swapchain whose device is gone has nothing left to free: the device took it)
         auto destroy_image = device_fn<PFN_vkDestroyImage>(sc->device, "vkDestroyImage");
         auto free_memory = device_fn<PFN_vkFreeMemory>(sc->device, "vkFreeMemory");
+        auto destroy_fence = device_fn<PFN_vkDestroyFence>(sc->device, "vkDestroyFence");
         for (uint32_t k = 0; k < sc->image_count; k++) {
+            if (sc->done[k]) destroy_fence(sc->device, sc->done[k], nullptr);
             if (sc->images[k]) destroy_image(sc->device, sc->images[k], nullptr);
             if (sc->memory[k]) free_memory(sc->device, sc->memory[k], nullptr);
         }
@@ -554,6 +580,7 @@ VkResult create_window_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR
     auto sc = new Swapchain();
     sc->device = device;
     sc->window = true;
+    sc->vsync = info->presentMode == VK_PRESENT_MODE_FIFO_KHR || info->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     sc->surface = uint64_t(info->surface);
     sc->image_count = std::clamp<uint32_t>(info->minImageCount, 2, kMaxImages);
     sc->width = std::clamp<uint32_t>(info->imageExtent.width, 1, 4096);
@@ -615,8 +642,9 @@ VkResult create_window_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR
         sc->pixels[k] = base + layout.offset;
         sc->row_bytes = uint32_t(layout.rowPitch);
     }
-    log("ps4kit/wsi: window swapchain of %u images %ux%u %s, rows of %u bytes, %s memory", sc->image_count, sc->width,
-        sc->height, bgra ? "B8G8R8A8" : "R8G8B8A8", sc->row_bytes, sc->coherent ? "coherent" : "cached");
+    log("ps4kit/wsi: window swapchain of %u images %ux%u %s, rows of %u bytes, %s memory, %s", sc->image_count, sc->width,
+        sc->height, bgra ? "B8G8R8A8" : "R8G8B8A8", sc->row_bytes, sc->coherent ? "coherent" : "cached",
+        sc->vsync ? "vsync" : "no vsync");
     *swapchain = reinterpret_cast<VkSwapchainKHR>(sc);
     return VK_SUCCESS;
 }
@@ -747,10 +775,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
     return VK_SUCCESS;
 }
 
+// Until the frame thread has handed over all of the swapchain's frames.
+void finish_window_frames(Swapchain* sc) {
+    if (!sc->window) return;
+    std::unique_lock lk(g_frames.lock);
+    g_frames.handed_over.wait(lk, [&] { return std::none_of(sc->busy, sc->busy + kMaxImages, [](bool b) { return b; }); });
+}
+
 VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
                                                const VkAllocationCallbacks*) {
     if (!swapchain) return;
     std::lock_guard lk(g_lock);
+    finish_window_frames(reinterpret_cast<Swapchain*>(swapchain));
     device_fn<PFN_vkDeviceWaitIdle>(device, "vkDeviceWaitIdle")(device);
     free_swapchain(reinterpret_cast<Swapchain*>(swapchain));
 }
@@ -802,6 +838,34 @@ std::atomic<uint64_t> g_wait_ns{0};
 std::atomic<uint32_t> g_timeouts{0};
 std::atomic<int64_t> g_last_arg{0};
 
+// How long after the one before a frame came (the 10 s window; g_stats.lock): under a refresh and a half of a 60 Hz
+// display, under two and a half, longer
+uint32_t g_paces[3];
+
+// The GPU's load: its busy time over the last half second or more, for gpu_load(), and over the log's window.
+constexpr double kGpuTicksPerMs = 100000.0;
+struct GpuWindow {
+    uint64_t since_ns = 0, busy = 0;
+    uint32_t frames = 0;
+    // true and the window begun anew when it is `ns` old: the GPU's ms a frame, and its share of the time
+    bool turn(uint64_t now, uint64_t ticks, uint64_t ns, double* ms, double* share) {
+        frames++;
+        if (since_ns && now - since_ns < ns) return false;
+        const bool full = since_ns != 0 && frames && now > since_ns;  // (a program's first frame may end the log's window)
+        if (full) {
+            const double busy_ms = double(ticks - busy) / kGpuTicksPerMs;
+            *ms = busy_ms / frames;
+            *share = std::min(1.0, busy_ms / (double(now - since_ns) / 1e6));
+        }
+        since_ns = now;
+        busy = ticks;
+        frames = 0;
+        return full;
+    }
+};
+GpuWindow g_gpu_now, g_gpu_log;  // (g_stats.lock)
+std::atomic<uint32_t> g_gpu_frame_us{0}, g_gpu_permille{0};
+
 constexpr int kWaitTries = 40;
 constexpr OrbisKernelUseconds kWaitSlice = 5000;  // 40 x 5 ms: 200 ms at most, then the image is used anyway
 
@@ -852,9 +916,24 @@ void count_present() {
     std::lock_guard lk(g_stats.lock);
     const uint64_t t = now_ns();
     g_last_present_ns.store(t, std::memory_order_relaxed);
-    if (g_stats.last_present_ns) g_stats.longest_ns = std::max(g_stats.longest_ns, t - g_stats.last_present_ns);
+    if (g_stats.last_present_ns) {
+        const uint64_t apart = t - g_stats.last_present_ns;
+        g_stats.longest_ns = std::max(g_stats.longest_ns, apart);
+        g_paces[apart < 25000000 ? 0 : apart < 41700000 ? 1 : 2]++;
+    }
     g_stats.last_present_ns = t;
     g_stats.flips++;
+    uint64_t ticks = 0, span = 0;
+    double ms = 0, share = 0;
+    if (ac_ps4_get_gpu_busy) ac_ps4_get_gpu_busy(&ticks, &span);
+    if (g_gpu_now.turn(t, ticks, 500000000, &ms, &share)) {
+        g_gpu_frame_us = uint32_t(ms * 1000);
+        g_gpu_permille = uint32_t(share * 1000);
+    }
+    if (!g_gpu_log.since_ns)
+        g_gpu_log.turn(t, ticks, 0, &ms, &share);
+    else
+        g_gpu_log.frames++;
     auto now = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(now - g_stats.start).count();
     if (secs < 10.0) return;
@@ -864,11 +943,17 @@ void count_present() {
     s.longest_frame_ms = double(g_stats.longest_ns) / 1e6;
     s.acquire_timeouts = g_timeouts.exchange(0);
     g_stats.last = s;
+    char gpu[64] = "";
+    g_gpu_log.frames--;  // (turn counts this one)
+    if (g_gpu_log.turn(t, ticks, 0, &ms, &share) && ticks)
+        snprintf(gpu, sizeof gpu, "; GPU busy %.1f ms a frame, %.0f%% of the time", ms, share * 100);
     if (g_stats_log.load())
         log("ps4kit/wsi: %.1f flips/s, longest frame %.1f ms, acquire waits %.0f ms/s, %u timeouts, flipArg %lld of "
-            "%llu submitted",
+            "%llu submitted%s; frames under 25 ms: %u, under 42 ms: %u, longer: %u",
             s.flips_per_second, s.longest_frame_ms, s.acquire_wait_ms_per_second, s.acquire_timeouts,
-            (long long)g_last_arg.load(), (unsigned long long)g_flips.load());
+            (long long)g_last_arg.load(), (unsigned long long)g_flips.load(), gpu, g_paces[0], g_paces[1],
+            g_paces[2]);
+    std::fill(std::begin(g_paces), std::end(g_paces), 0);
     g_stats.start = now;
     g_stats.flips = 0;
     g_stats.longest_ns = 0;
@@ -880,6 +965,107 @@ VkQueue graphics_queue(VkDevice device) {
     return q;
 }
 
+// ---- window mode's frame thread (set_window_frames) --------------------------------------------------------------
+
+// Waits for each frame's fence and hands it over, in the order they were presented.
+void* frame_thread(void*) {
+    std::unique_lock lk(g_frames.lock);
+    for (;;) {
+        g_frames.queued.wait(lk, [] { return !g_frames.frames.empty(); });
+        const auto [sc, image] = g_frames.frames.front();
+        g_frames.frames.pop_front();
+        lk.unlock();
+        const VkResult r =
+            device_fn<PFN_vkWaitForFences>(sc->device, "vkWaitForFences")(sc->device, 1, &sc->done[image], VK_TRUE, UINT64_MAX);
+        if (r == VK_SUCCESS) {
+            if (!sc->coherent) {
+                VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                range.memory = sc->memory[image];
+                range.size = VK_WHOLE_SIZE;
+                device_fn<PFN_vkInvalidateMappedMemoryRanges>(sc->device, "vkInvalidateMappedMemoryRanges")(sc->device,
+                                                                                                          1, &range);
+            }
+            if (auto show = g_frame_show.load()) show(&sc->frames[image]);
+            count_present();
+        } else {
+            sc->lost = r;
+        }
+        lk.lock();
+        sc->busy[image] = false;
+        g_frames.handed_over.notify_all();
+    }
+    return nullptr;
+}
+
+// The image's frame to the frame thread; false: hand it over here, as without the thread.
+bool queue_window_frame(VkQueue queue, Swapchain* sc, uint32_t image) {
+    const auto begin = g_frame_begin.load();
+    if (!begin || g_frames.thread < 0) return false;
+    ps4kit_window_frame& frame = sc->frames[image];
+    frame.surface = sc->surface;
+    frame.pixels = sc->pixels[image];
+    frame.width = sc->width;
+    frame.height = sc->height;
+    frame.row_bytes = sc->row_bytes;
+    frame.bgra = sc->format == VK_FORMAT_B8G8R8A8_UNORM;
+    frame.vsync = sc->vsync;
+    if (!begin(&frame)) return false;
+    VkResult r = VK_SUCCESS;
+    if (!sc->done[image]) {
+        const VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        r = device_fn<PFN_vkCreateFence>(sc->device, "vkCreateFence")(sc->device, &fci, nullptr, &sc->done[image]);
+    } else {
+        r = device_fn<PFN_vkResetFences>(sc->device, "vkResetFences")(sc->device, 1, &sc->done[image]);
+    }
+    // (no submission of its own: the fence takes the queue's last one, as vkQueueWaitIdle's does)
+    if (r == VK_SUCCESS) r = device_fn<PFN_vkQueueSubmit>(sc->device, "vkQueueSubmit")(queue, 0, nullptr, sc->done[image]);
+    if (r != VK_SUCCESS) {
+        log("ps4kit/wsi: no fence for a window's frame: %d", int(r));
+        return false;
+    }
+    std::unique_lock lk(g_frames.lock);
+    if (!g_frames.thread) {
+        pthread_t thread;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 256 << 10);
+        const int error = pthread_create(&thread, &attr, frame_thread, nullptr);
+        pthread_attr_destroy(&attr);
+        g_frames.thread = error ? -1 : 1;
+        if (!error) pthread_detach(thread);
+        log(error ? "ps4kit/wsi: the frame thread did not start (%d)" : "ps4kit/wsi: frames handed over on a thread of their own",
+            error);
+        if (error) return false;
+    }
+    sc->busy[image] = true;
+    g_frames.frames.emplace_back(sc, image);
+    g_frames.queued.notify_one();
+    // Until the frame before is handed over: a program ahead of the display is held here, one frame ahead, and not only
+    // when every image is taken (three frames later on the screen: 50 ms at 60 Hz). The GPU has this frame to work on.
+    g_frames.handed_over.wait(lk, [&] {
+        for (uint32_t k = 0; k < sc->image_count; k++)
+            if (k != image && sc->busy[k]) return false;
+        return true;
+    });
+    return true;
+}
+
+// Until the image's frame has been handed over; false when the timeout (ns) comes first.
+bool wait_handed_over(Swapchain* sc, uint32_t image, uint64_t timeout) {
+    std::unique_lock lk(g_frames.lock);
+    if (!sc->busy[image]) return true;
+    if (timeout == 0) return false;
+    const uint64_t t0 = now_ns();
+    const auto free = [&] { return !sc->busy[image]; };
+    bool ok = true;
+    if (timeout >= 3600ull * 1000000000)
+        g_frames.handed_over.wait(lk, free);
+    else
+        ok = g_frames.handed_over.wait_for(lk, std::chrono::nanoseconds(timeout), free);
+    g_wait_ns += now_ns() - t0;
+    return ok;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
                                                    VkSemaphore, VkFence fence, uint32_t* index) {
     auto sc = reinterpret_cast<Swapchain*>(swapchain);
@@ -887,6 +1073,7 @@ VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainK
     const uint32_t image = sc->next_image;
     // (a zero timeout asks not to block: the spec's VK_NOT_READY, the image stays next)
     if (!wait_off_screen(sc, image, timeout)) return VK_NOT_READY;
+    if (sc->window && !wait_handed_over(sc, image, timeout)) return timeout ? VK_TIMEOUT : VK_NOT_READY;
     *index = image;
     sc->next_image = (image + 1) % sc->image_count;
     step("wsi: acquired image %u", image);
@@ -918,7 +1105,14 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
             result = VK_ERROR_OUT_OF_DATE_KHR;
             continue;
         }
+        if (sc->window && queue_window_frame(queue, sc, image)) {
+            const VkResult r = sc->lost.load();
+            if (info->pResults) info->pResults[k] = r;
+            if (r != VK_SUCCESS) result = r;
+            continue;
+        }
         if (sc->window) {  // the GPU's frame, once drawn, to the hook (its pixels stay until acquired again)
+            finish_window_frames(sc);  // (those the frame thread still has first)
             if (!waited) device_fn<PFN_vkQueueWaitIdle>(sc->device, "vkQueueWaitIdle")(queue);
             waited = true;
             if (!sc->coherent) {
@@ -1163,6 +1357,17 @@ void* vk_get_instance_proc_addr() { return reinterpret_cast<void*>(&GetInstanceP
 
 void set_window_present(WindowPresent hook) { g_window_present = hook; }
 
+void set_window_frames(WindowFrameBegin begin, WindowFrameShow show) {
+    g_frame_show = show;
+    g_frame_begin = show ? begin : nullptr;
+}
+
+bool gpu_load(uint32_t* frame_us, uint32_t* busy_permille) {
+    *frame_us = g_gpu_frame_us.load(std::memory_order_relaxed);
+    *busy_permille = g_gpu_permille.load(std::memory_order_relaxed);
+    return *frame_us != 0;
+}
+
 bool video_out_open() { return open_video_out(); }
 
 int video_handle() { return open_video_out() ? g_video : -1; }
@@ -1274,6 +1479,14 @@ extern "C" void ps4kit_set_window_present(void (*hook)(unsigned long long surfac
         present = [](uint64_t surface, const void* pixels, uint32_t width, uint32_t height, uint32_t row_bytes,
                      bool bgra) { ps4kit::g_window_present_c(surface, pixels, width, height, row_bytes, bgra ? 1 : 0); };
     ps4kit::set_window_present(present);
+}
+
+extern "C" void ps4kit_set_window_frames(int (*begin)(struct ps4kit_window_frame*), void (*show)(struct ps4kit_window_frame*)) {
+    ps4kit::set_window_frames(begin, show);
+}
+
+extern "C" int ps4kit_gpu_load(unsigned* frame_us, unsigned* busy_permille) {
+    return ps4kit::gpu_load(frame_us, busy_permille) ? 1 : 0;
 }
 
 extern "C" int ps4kit_video_handle(void) { return ps4kit::video_handle(); }

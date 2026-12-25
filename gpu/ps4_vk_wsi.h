@@ -17,6 +17,16 @@
 
 #include <cstdint>
 
+// A frame for set_window_frames()'s hooks.
+extern "C" struct ps4kit_window_frame {
+    unsigned long long surface;
+    const void* pixels;       // rows row_bytes apart
+    unsigned width, height, row_bytes;
+    int bgra;                 // 1 for B8G8R8A8, 0 for R8G8B8A8
+    int vsync;                // the swapchain's mode is FIFO: one frame a refresh
+    alignas(8) unsigned char app[192];  // begin()'s notes for show()
+};
+
 namespace ps4kit {
 
 // VideoOut's 1080p output.
@@ -96,6 +106,21 @@ using WindowPresent = void (*)(uint64_t surface, const void* pixels, uint32_t wi
                                uint32_t row_bytes, bool bgra);
 void set_window_present(WindowPresent hook);
 
+// Window mode without the wait for the GPU in vkQueuePresentKHR (set_window_present() must be set too, for the frames
+// begin() turns down). begin() is called in the present, on its thread: 1, and the present returns when the frame
+// before is handed over; a thread of the window system waits for the GPU and then calls show() with the same frame, in
+// the order of the presents, and the image can be acquired again when show() returns. 0: this frame goes to the
+// set_window_present() hook as before. So the GPU goes on with the next frame while show() copies this one or waits for
+// the display.
+using WindowFrameBegin = int (*)(ps4kit_window_frame* frame);
+using WindowFrameShow = void (*)(ps4kit_window_frame* frame);
+void set_window_frames(WindowFrameBegin begin, WindowFrameShow show);
+
+// The GPU's load over the last half second or so of presents: its busy time a frame in us and its share of the time in
+// thousandths. From the time the GPU reaches a submission until it has finished it, so waits inside of it count too.
+// False before the first half second, or with a Mesa without ac_ps4_get_gpu_busy().
+bool gpu_load(uint32_t* frame_us, uint32_t* busy_permille);
+
 // --- Options (all may change at any time) --------------------------------------------------------------------------
 
 // Where the WSI's log lines go. Default (nullptr): ps4_boot_trace() of the kit's ps4_crashlog.cpp when it is
@@ -133,6 +158,9 @@ void ps4kit_set_log(void (*log)(const char* line));
 // set_window_present() for C (bgra: 1 for B8G8R8A8, 0 for R8G8B8A8)
 void ps4kit_set_window_present(void (*hook)(unsigned long long surface, const void* pixels, unsigned width,
                                             unsigned height, unsigned row_bytes, int bgra));
+// set_window_frames() and gpu_load() for C
+void ps4kit_set_window_frames(int (*begin)(struct ps4kit_window_frame* frame), void (*show)(struct ps4kit_window_frame* frame));
+int ps4kit_gpu_load(unsigned* frame_us, unsigned* busy_permille);
 int ps4kit_video_handle(void);
 unsigned long long ps4kit_flip_count(void);
 }
