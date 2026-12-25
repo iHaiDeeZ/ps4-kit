@@ -158,10 +158,29 @@ void ps4_kstate_report(int fd, const char* title, int interval_ms);
 // starvation boost; Windows has both). Its lines go to log_fd with write().
 void ps4_kit_start_starvation_guard(int period_ms, int starve_ms, int boost_priority, int log_fd);
 void ps4_guard_set_enabled(int on);
-// The guard looks after the threads of the app's other processes too, those watch_pid(pid) is
-// non-zero for (an app that runs processes of its own: WinePS4's programs). Raised by rtprio_thread
-// where the kernel lets it (else "left alone", once a thread). watch_pid is called from the guard's
-// thread: no locks.
+// The same guard in steps, for a program with threads of several priorities and long work on the low ones. A
+// thread that stood ready for starve_ms with at most low_share percent of a core is raised to step[0] (the
+// program's normal priority: round robin with its busy threads, so not at their cost alone) until it has slept
+// through a look, for hold_ms at most; starved there too, or not below step[0], it goes to step[1] (above the
+// program's every thread) for turn_ms. The looks come every period_ms, every busy_ms while a thread stands ready
+// with no core or is raised (a look is ~2 ms of a core). The first 8 raises get a line each, then one every 10 s.
+// One guard a process: the first started stays. 0 started, -1 not (one runs already, no memory).
+typedef struct {
+    int period_ms, busy_ms;
+    int starve_ms, low_share;
+    int step[2];        // 256..767; step[1] 0: none
+    int hold_ms, turn_ms;
+    int log_fd;
+    char label[40];     // in its lines: "[guard label]"
+} ps4_guard_options_t;
+int ps4_kit_start_guard(const ps4_guard_options_t* options);
+// Call before a thread's priority is changed by the app itself (any thread, no lock): the priority it is about to
+// get is the one the guard puts it back to, also when that is the very one the guard raised it to.
+void ps4_guard_own_priority(int tid, int priority);
+// The guard's looks (ps4_guard_report's shares) take in the threads of the app's other processes too, those
+// watch_pid(pid) is non-zero for. It can't raise them: rtprio_thread finds threads of the caller's own process only
+// ("left alone", once a thread), so each such process starts a guard of its own. watch_pid is called from the
+// guard's thread: no locks.
 void ps4_guard_watch(int (*watch_pid)(int pid));
 // "cores (N looks): name 97%, name 85%, ...; starved and raised N (name xN, ...); look N us (max N)":
 // the share of the guard's looks that found each thread on a core since the previous call (the top

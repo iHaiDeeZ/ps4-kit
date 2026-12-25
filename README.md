@@ -141,6 +141,9 @@ changing it or porting onto it.
     every core while the thread they wait on is ready but never runs.
   - `ps4_kit_start_starvation_guard` reads the kernel's thread state each period, and raises the
     priority of any thread left ready without a core for too long.
+  - A guard reaches the threads of its own process only (`rtprio_thread` finds no others). An app that runs
+    processes of its own calls `ps4_kit_start_guard` in each: a starved thread shares the cores at the program's
+    normal priority until its work is done. Host tests: `tests/guard`.
   - `ps4_kstate_report` writes that state into a freeze report without using signals, stdio or the
     heap.
 
