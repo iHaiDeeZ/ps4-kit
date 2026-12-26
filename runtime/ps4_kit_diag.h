@@ -177,6 +177,9 @@ int ps4_kit_start_guard(const ps4_guard_options_t* options);
 // Call before a thread's priority is changed by the app itself (any thread, no lock): the priority it is about to
 // get is the one the guard puts it back to, also when that is the very one the guard raised it to.
 void ps4_guard_own_priority(int tid, int priority);
+// A new thread, before it runs any code of the app's (the kit's pthread_create calls it): what an ended thread with the
+// same id said above isn't its own.
+void ps4_guard_thread_began(int tid);
 // The guard's looks (ps4_guard_report's shares) take in the threads of the app's other processes too, those
 // watch_pid(pid) is non-zero for. It can't raise them: rtprio_thread finds threads of the caller's own process only
 // ("left alone", once a thread), so each such process starts a guard of its own. watch_pid is called from the

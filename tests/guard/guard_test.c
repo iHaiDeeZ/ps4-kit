@@ -319,6 +319,18 @@ static void t_tid_reuse(void) {
     CHECK(set_done && w1->prio == 700 && w1->raises == 0);
 }
 static void t_tid_reuse_unsaid(void) { unsaid = 1; t_tid_reuse(); }
+/* a thread that told its priority has ended, and its id is a new one's that tells none (one Wine didn't start: WinePS4's
+ * vk-commands): put back to its own after a raise, not to the ended one's */
+static void t_tid_reuse_told(void) {
+    for (int i = 0; i < 7; i++) add("spin", 690, forever);
+    jobs = 1; job_us = 400000;
+    w0 = add("new", 700, compile);
+    ps4_guard_own_priority(w0->tid, 720);
+    if (!unsaid) ps4_guard_thread_began(w0->tid); /* (the kit's ps4_thread_entry) */
+    go(NEW, 6000);
+    CHECK(jobs_done == 1 && w0->raises && w0->prio == (unsaid ? 720 : 700));
+}
+static void t_tid_reuse_hidden(void) { unsaid = 1; t_tid_reuse_told(); }
 static void ends(void) { if (!set_done && w0->prio == 700) { w0->state = DEAD; set_done = 1; } }
 static void t_ends(void) {
     for (int i = 0; i < 7; i++) add("spin", 700, forever);
@@ -640,7 +652,7 @@ int main(int argc, char** argv) {
         {"raised, then given 700 by the app", t_own_same}, {"raised, then given 690", t_own_other},
         {"raised, then given 740", t_own_lower}, {"raised, then set to 680", t_own_unsaid},
         {"a raised thread's id reused", t_tid_reuse}, {"the same, by a thread nobody told of", t_tid_reuse_unsaid},
-        {"a raised thread ends", t_ends},
+        {"a raised thread ends", t_ends}, {"an ended thread's word isn't its id's next one's", t_tid_reuse_told}, {"X without the kit's word", t_tid_reuse_hidden},
         {"1600 thread ids in one life", t_many}, {"a low thread that never sleeps", t_idle_busy},
         {"another process's threads are out of reach", t_other_process}, {"the kernel refuses the raise", t_refused},
         {"the one-step guard of the other apps", t_old_way}, {"X race undo", t_race_undo}, {"X race raise", t_race_raise}, {"X 640 thread", t_mixer}, {"X 680 thread", t_audio}, {"X toggling", t_toggle}, {"X chain", t_chain}, {"X rare", t_rare}, {"X direct", t_direct}, {"X sleep", t_yield}, {"X lock, no guard", t_lock_none}, {"X lock, guard", t_lock_new}, {"2% of a core is starved too", t_trickle}, {"a look is handed on", t_look},

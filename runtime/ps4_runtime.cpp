@@ -128,6 +128,7 @@ __attribute__((weak)) void ps4_boot_trace(const char*) {}                    // 
 __attribute__((weak)) void ps4_install_signal_stack(void) {}                 // ps4_crashlog.cpp
 __attribute__((weak)) void ps4_watch_thread(const char*) {}                  // ps4_sampler.cpp
 __attribute__((weak)) void ps4_profile_thread_begin(void) {}                 // ps4_profile.cpp
+__attribute__((weak)) void ps4_guard_thread_began(int) {}                    // ps4_kstate.c
 __attribute__((weak)) void ps4_kit_configure_heap(ps4_kit_heap_options*) {}  // the app (ps4_kit.h)
 
 // The real functions behind the wraps (the linker's --wrap binds them).
@@ -2502,6 +2503,7 @@ __attribute__((noinline, disable_tail_calls)) void* ps4_thread_entry(void* raw) 
         // the kernel thread on the stack: once it is gone the stack may be handed out again (lazyStackReusable)
         g_lazyStacks[start.lazy - 1].tid.store(ps4k_threadId(), std::memory_order_release);
     }
+    ps4_guard_thread_began(ps4k_threadId());  // (the system gives an ended thread's id to the next new one)
     ps4k_scePthreadSetaffinity(ps4k_scePthreadSelf(), newThreadCores());
     if (ps4_new_thread_priority)
         ps4k_scePthreadSetprio(ps4k_scePthreadSelf(), ps4_new_thread_priority);

@@ -665,6 +665,12 @@ void ps4_guard_own_priority(int tid, int priority) {
         __atomic_store_n(&s_own[tid & 1023], (unsigned long long)(unsigned)tid << 32 | (unsigned)priority, __ATOMIC_SEQ_CST);
 }
 
+void ps4_guard_thread_began(int tid) {
+    unsigned long long said = __atomic_load_n(&s_own[tid & 1023], __ATOMIC_SEQ_CST);
+    if (said && (int)(said >> 32) == tid)
+        __atomic_compare_exchange_n(&s_own[tid & 1023], &said, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
 /* The guard's raise and its undo. By rtprio_thread when the calibration checked its numbers: any thread of this
  * process, and no lock (s_rtp_ok); else through the kit's thread watch (scePthreadSetprio: the kit's threads only,
  * and it can block on a starved thread's lock). */
