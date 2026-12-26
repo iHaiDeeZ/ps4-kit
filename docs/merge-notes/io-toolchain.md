@@ -18,6 +18,7 @@ Kit version = the 125-line one, plus:
 - **`localhost`** answers 127.0.0.1 without the resolver (musl looks in an /etc/hosts the PS4 doesn't have).
 - `gethostbyname` defined outright (M33: libc.a's imports a symbol no console module has, and create-fself refuses the link). A `__wrap_gethostbyname` is defined too, on the same internal lookup, so a build that still passes `--wrap=gethostbyname` (Crema's cmake) links. Neither calls the other through the symbol: with that wrap in force the call would come back.
 - `ps4_net_resolve` / `ps4_net_forget` are public (ps4_kit_io.h).
+- A name libSceNet doesn't find is asked for directly at the servers of the port's own `ps4_net_dns_servers` (weak: none), ps4_dns.h; `ps4_net_why` says why a name wasn't found; `ps4_net_resolve_at` asks given servers. Test: tests/dns.
 - Pool name "ps4kit-dns" (was crema-/v3k-/m33-/smw-dns).
 - The boot trace is reached through a weak do-nothing default definition, not a weak reference (see "Weak symbols" below).
 

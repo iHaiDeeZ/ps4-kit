@@ -5,6 +5,9 @@
 // the C library as text, so its results (and freeaddrinfo) stay its own.
 // Numeric addresses and empty names go straight to the C library.
 //
+// When libSceNet has no answer, the console's DNS servers are asked directly (ps4_dns.h): a port names them with
+// ps4_net_dns_servers. ps4_net_why says why a name wasn't found.
+//
 // Answers are kept for a minute and failures for 5 s: a lookup is a round trip to the router at
 // best and 2 x 5 s when the name has no answer, and the share code (ps4_netfs.cpp) and games'
 // reconnect loops ask for the same name again and again.
@@ -21,6 +24,7 @@
 #include <mutex>
 #include <string>
 
+#include "ps4_dns.h"
 #include "ps4_kit_io.h"
 
 extern "C" {
@@ -40,6 +44,12 @@ int sceNetResolverDestroy(int resolver);
 // undefined would become an import, and create-fself refuses those ("missing module for symbol").
 extern "C" __attribute__((weak)) void ps4_boot_trace(const char*) {}
 
+// The console's DNS servers (network byte order), how many: a port that links libSceNetCtl has its own (WinePS4,
+// port/ps4_ifaddrs.c). Without one only libSceNet is asked.
+#ifndef PS4_NET_OWN_SERVERS  // (tests/dns has it in the same file)
+extern "C" __attribute__((weak)) int ps4_net_dns_servers(uint32_t*, int) { return 0; }
+#endif
+
 namespace {
 
 constexpr uint32_t kSysmoduleNet = 0x8000001C;  // ORBIS_SYSMODULE_INTERNAL_NET
@@ -54,6 +64,7 @@ void trace(const char* line) {
 struct Kept {
     std::string name;
     uint32_t address = 0;  // network byte order; 0: no answer
+    std::string why;       // then: why there was none
     std::chrono::steady_clock::time_point until{};
 };
 
@@ -73,7 +84,7 @@ bool findKept(const char* name, uint32_t& address) {
     return false;
 }
 
-void keep(const char* name, uint32_t address) {
+void keep(const char* name, uint32_t address, const std::string& why = "") {
     const auto until = std::chrono::steady_clock::now() + (address ? kKeepFound : kKeepMissing);
     std::lock_guard lock(s_keptLock);
     Kept* slot = nullptr;
@@ -86,10 +97,42 @@ void keep(const char* name, uint32_t address) {
     }
     slot->name = name;
     slot->address = address;
+    slot->why = why;
     slot->until = until;
 }
 
-// The name's IPv4 address (network byte order) from libSceNet's resolver; false if it has none.
+// libSceNet's resolver. False: why
+bool askSystem(const char* name, uint32_t& address, std::string& why) {
+    static std::mutex s_poolLock;
+    static int s_pool = -1;
+    char text[64];
+    int pool;
+    {
+        std::lock_guard lock(s_poolLock);
+        if (s_pool < 0) {  // (tried again by the next lookup: once refused, no name was found until the app closed)
+            sceSysmoduleLoadModuleInternal(kSysmoduleNet);
+            sceNetInit();
+            s_pool = sceNetPoolCreate("ps4kit-dns", 64 * 1024, 0);
+        }
+        pool = s_pool;
+    }
+    const int resolver = pool < 0 ? pool : sceNetResolverCreate("ps4kit-dns", pool, 0);
+    if (resolver < 0) {
+        snprintf(text, sizeof(text), "the PS4's resolver did not start: %#x", static_cast<unsigned>(resolver));
+        why = text;
+        return false;
+    }
+    const int result = sceNetResolverStartNtoa(resolver, name, &address, 5 * 1000 * 1000, 2, 0);
+    sceNetResolverDestroy(resolver);
+    if (result >= 0 && address != 0)
+        return true;
+    address = 0;
+    snprintf(text, sizeof(text), "the PS4's resolver: %#x", static_cast<unsigned>(result));
+    why = text;
+    return false;
+}
+
+// The name's IPv4 address (network byte order); false if it has none.
 bool lookUp(const char* name, uint32_t& out) {
     // "localhost" isn't in any DNS, and musl would look for it in an /etc/hosts the PS4 hasn't got
     if (strcasecmp(name, "localhost") == 0) {
@@ -98,27 +141,25 @@ bool lookUp(const char* name, uint32_t& out) {
     }
     if (findKept(name, out))
         return out != 0;
-    static std::once_flag s_init;
-    static int s_pool = -1;
-    std::call_once(s_init, [] {
-        sceSysmoduleLoadModuleInternal(kSysmoduleNet);
-        sceNetInit();
-        s_pool = sceNetPoolCreate("ps4kit-dns", 64 * 1024, 0);
-    });
-    if (s_pool < 0)
-        return false;
-    const int resolver = sceNetResolverCreate("ps4kit-dns", s_pool, 0);
-    if (resolver < 0)
-        return false;  // (not kept: out of resolvers is no answer about the name)
+    char line[400];
+    std::string why;
     uint32_t address = 0;
-    const int result = sceNetResolverStartNtoa(resolver, name, &address, 5 * 1000 * 1000, 2, 0);
-    sceNetResolverDestroy(resolver);
-    char line[200];
-    if (result < 0 || address == 0) {
-        snprintf(line, sizeof(line), "dns: %s not found (%#x)", name, static_cast<unsigned>(result));
-        trace(line);
-        keep(name, 0);
-        return false;
+    if (!askSystem(name, address, why)) {
+        // (a name without a dot is the local network's own: the servers don't know it)
+        uint32_t servers[4];
+        const int count = strchr(name, '.') ? ps4_net_dns_servers(servers, 4) : 0;
+        std::string direct;
+        if (count > 0 && ps4dns::ask(name, servers, count, address, direct)) {
+            snprintf(line, sizeof(line), "dns: %s: %s; its DNS server asked directly knew it", name, why.c_str());
+            trace(line);
+        } else {
+            if (count > 0)
+                why += "; asked directly: " + direct;
+            snprintf(line, sizeof(line), "dns: %s not found (%s)", name, why.c_str());
+            trace(line);
+            keep(name, 0, why);
+            return false;
+        }
     }
     snprintf(line, sizeof(line), "dns: %s is %u.%u.%u.%u", name, address & 0xFF, (address >> 8) & 0xFF,
              (address >> 16) & 0xFF, (address >> 24) & 0xFF);
@@ -143,6 +184,31 @@ extern "C" int ps4_net_resolve(const char* name, char* text, size_t size) {
     snprintf(text, size, "%u.%u.%u.%u", address & 0xFF, (address >> 8) & 0xFF, (address >> 16) & 0xFF,
              (address >> 24) & 0xFF);
     return 1;
+}
+
+extern "C" int ps4_net_resolve_at(const char* name, const uint32_t* servers, int count, char* text, size_t size,
+                                  char* why, size_t whySize) {
+    uint32_t address = 0;
+    std::string reason;
+    const bool found = name && *name && ps4dns::ask(name, servers, count, address, reason);
+    if (why && whySize)
+        snprintf(why, whySize, "%s", reason.c_str());
+    if (!found)
+        return 0;
+    snprintf(text, size, "%u.%u.%u.%u", address & 0xFF, (address >> 8) & 0xFF, (address >> 16) & 0xFF,
+             (address >> 24) & 0xFF);
+    return 1;
+}
+
+extern "C" int ps4_net_why(const char* name, char* text, size_t size) {
+    std::lock_guard lock(s_keptLock);
+    for (const Kept& kept : s_kept) {
+        if (name && kept.name == name && !kept.address && !kept.why.empty()) {
+            snprintf(text, size, "%s", kept.why.c_str());
+            return 1;
+        }
+    }
+    return 0;
 }
 
 extern "C" void ps4_net_forget(void) {

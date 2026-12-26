@@ -22,6 +22,18 @@ extern "C" {
 // DNS on the PS4). Answers are kept for a minute, failures for 5 s. 1 when found, 0 when not.
 int ps4_net_resolve(const char* name, char* text, size_t size);
 
+// The console's DNS servers (network byte order; how many): a weak one says none. A port that links libSceNetCtl
+// defines it, and a name libSceNet's resolver doesn't find is then asked for there directly.
+int ps4_net_dns_servers(uint32_t* servers, int max);
+
+// Why the last lookup of name found nothing ("the PS4's resolver: 0x...; asked directly: 192.0.2.1: no answer"): 1,
+// or 0 when it isn't known (any more).
+int ps4_net_why(const char* name, char* text, size_t size);
+
+// The address of name from these servers (network byte order) and no other, nothing kept: 1 when found, else 0 and why.
+int ps4_net_resolve_at(const char* name, const uint32_t* servers, int count, char* text, size_t size, char* why,
+                       size_t whySize);
+
 // Forgets the kept answers (the network changed, a server moved).
 void ps4_net_forget(void);
 
