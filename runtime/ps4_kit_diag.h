@@ -186,6 +186,11 @@ void ps4_guard_watch(int (*watch_pid)(int pid));
 // the share of the guard's looks that found each thread on a core since the previous call (the top
 // `top`), and the threads it raised.
 void ps4_guard_report(char* out, size_t size, int top);
+// Every look of this process's guard goes to `look` too (the threads as read, how many, when the read began in us of
+// CLOCK_MONOTONIC): a profile of the threads costs no second read of the kernel's records (~2 ms of a core each). It is
+// called on the guard's thread: brief, no lock a thread may hold for long. NULL: none. 0: a guard was started and will
+// call it, -1: no guard here (read with ps4_kstate_read).
+int ps4_guard_set_look(void (*look)(const ps4_kstate_thread_t* threads, int count, unsigned long long at_us));
 // Names the calling thread for the kernel (16 characters: the kernel view, the guard) and the kit's
 // thread watch (hang dumps).
 void ps4_kit_name_thread(const char* name);

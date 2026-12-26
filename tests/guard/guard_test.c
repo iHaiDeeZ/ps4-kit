@@ -257,6 +257,21 @@ static void t_quiet(void) { /* cores free or shared: nothing is raised */
     go(NEW, 5000);
     CHECK(w0->raises == 0 && w1->raises == 0 && w1->runtime > 4000000);
 }
+/* (ps4_guard_set_look) every look is handed on as it was read */
+static int looked; static unsigned long long look_at, look_run;
+static void on_look(const ps4_kstate_thread_t* t, int n, unsigned long long at) {
+    looked++;
+    CHECK(at > look_at);
+    look_at = at;
+    for (int i = 0; i < n; i++) if (t[i].tid == w0->tid) { CHECK(t[i].runtime_us >= look_run); look_run = t[i].runtime_us; }
+}
+static void t_look(void) {
+    CHECK(ps4_guard_set_look(on_look) == -1); /* (no guard yet: kept for one that starts) */
+    w0 = add("busy", 700, forever);
+    go(NEW, 5000);
+    CHECK(looked >= 18 && looked <= 21 && look_run > 4500000);
+    CHECK(ps4_guard_set_look(NULL) == 0);
+}
 static void t_round_robin_not_starved(void) { /* 30 busy at 700 share: no raise */
     for (int i = 0; i < 30; i++) add("busy", 700, forever);
     go(NEW, 5000);
@@ -628,7 +643,7 @@ int main(int argc, char** argv) {
         {"a raised thread ends", t_ends},
         {"1600 thread ids in one life", t_many}, {"a low thread that never sleeps", t_idle_busy},
         {"another process's threads are out of reach", t_other_process}, {"the kernel refuses the raise", t_refused},
-        {"the one-step guard of the other apps", t_old_way}, {"X race undo", t_race_undo}, {"X race raise", t_race_raise}, {"X 640 thread", t_mixer}, {"X 680 thread", t_audio}, {"X toggling", t_toggle}, {"X chain", t_chain}, {"X rare", t_rare}, {"X direct", t_direct}, {"X sleep", t_yield}, {"X lock, no guard", t_lock_none}, {"X lock, guard", t_lock_new}, {"2% of a core is starved too", t_trickle},
+        {"the one-step guard of the other apps", t_old_way}, {"X race undo", t_race_undo}, {"X race raise", t_race_raise}, {"X 640 thread", t_mixer}, {"X 680 thread", t_audio}, {"X toggling", t_toggle}, {"X chain", t_chain}, {"X rare", t_rare}, {"X direct", t_direct}, {"X sleep", t_yield}, {"X lock, no guard", t_lock_none}, {"X lock, guard", t_lock_new}, {"2% of a core is starved too", t_trickle}, {"a look is handed on", t_look},
     };
     if (argc > 1 && !strcmp(argv[1], "model")) { model(); return 0; }
     if (argc > 1) log_fd = 1;

@@ -840,6 +840,8 @@ static void log_left_alone(guard_entry* e, int set, int had) {
     ks_put(s_guard.o.log_fd, &l);
 }
 
+static void (*volatile s_look)(const ps4_kstate_thread_t*, int, unsigned long long); /* (ps4_guard_set_look) */
+
 /* one look: 1 if a thread stands with no core or is raised (the next look comes sooner) */
 static int guard_look(unsigned long long* last_us) {
     static ps4_kstate_thread_t cur[KS_MAX];
@@ -849,6 +851,8 @@ static int guard_look(unsigned long long* last_us) {
     const unsigned long long now = ks_now_us(), cost = now - t0;
     int busy = 0;
 
+    void (*look)(const ps4_kstate_thread_t*, int, unsigned long long) = s_look;
+    if (look && n > 0) look(cur, n, t0);
     if (n < 0 || !g_lock(50)) return 1;
     const unsigned long long us = *last_us ? t0 - *last_us : 0;
     const int ms = !s_guard.steps ? o->period_ms : (int)(us / 1000);
@@ -1032,6 +1036,10 @@ int ps4_kit_start_guard(const ps4_guard_options_t* options) {
 
 void ps4_guard_set_enabled(int on) { s_guard.on = on != 0; }
 void ps4_guard_watch(int (*watch_pid)(int pid)) { s_watch_pid = watch_pid; }
+int ps4_guard_set_look(void (*look)(const ps4_kstate_thread_t*, int, unsigned long long)) {
+    s_look = look;
+    return s_guard.o.period_ms ? 0 : -1;
+}
 
 /* "name 97%, name 85%, ..." by the passes that found each on a core since the last call, then the
  * raised ones; the read's cost */
