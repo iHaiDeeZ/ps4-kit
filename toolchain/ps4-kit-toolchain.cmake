@@ -38,7 +38,7 @@ set(_ps4_c_flags
   "-target x86_64-pc-freebsd12-elf \
    -D_GNU_SOURCE -D__PS4__ -D__OPENORBIS__ -D__ORBIS__ \
    -DPS4 -D__BSD_VISIBLE -D_BSD_SOURCE \
-   -fPIC -funwind-tables -march=btver2 \
+     -fPIC -funwind-tables -march=btver2 -O3 -fvectorize -fno-math-errno \
    -isysroot ${OPENORBIS} -isystem ${PS4_SYSROOT}/libc-overlay -isystem ${OPENORBIS}/include")
 set(CMAKE_ASM_FLAGS_INIT "${_ps4_c_flags}")
 set(CMAKE_C_FLAGS_INIT "${_ps4_c_flags}")
