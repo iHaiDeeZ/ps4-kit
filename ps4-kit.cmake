@@ -157,11 +157,10 @@ set(_fsr_dir ${CMAKE_CURRENT_BINARY_DIR}/${target}_fsr)
 add_custom_command(OUTPUT ${_fsr_dir}/easu.h ${_fsr_dir}/rcas.h
   COMMAND ${CMAKE_COMMAND} -E make_directory ${_fsr_dir}
   COMMAND ${PS4_GLSLANG} -V --quiet --vn fsr_easu_spv -o ${_fsr_dir}/easu.h ${PS4_KIT_DIR}/gpu/fsr1/easu.comp
-  COMMAND ${PS4_GLSLANG} -V --quiet --vn fsr_rcas_spv -o ${_fsr_dir}/rcas.h ${PS4_KIT_DIR}/gpu/fsr1/rcas.comp)
+  COMMAND ${PS4_GLSLANG} -V --quiet --vn fsr_rcas_spv -o ${_fsr_dir}/rcas.h ${PS4_KIT_DIR}/gpu/fsr1/rcas.comp) 
+  DEPENDS ${PS4_KIT_DIR}/gpu/fsr1/easu.comp ${PS4_KIT_DIR}/gpu/fsr1/rcas.comp)
   target_sources(${target} PRIVATE ${PS4_KIT_DIR}/gpu/ps4_vk_wsi.cpp ${_fsr_dir}/easu.h ${_fsr_dir}/rcas.h)
   target_include_directories(${target} PRIVATE ${PS4_KIT_DIR}/gpu ${PS4_MESA_SRC}/include ${_fsr_dir})
-    target_sources(${target} PRIVATE ${PS4_KIT_DIR}/gpu/ps4_vk_wsi.cpp)
-    target_include_directories(${target} PRIVATE ${PS4_KIT_DIR}/gpu ${PS4_MESA_SRC}/include)
     set(libs
         src/amd/vulkan/libvulkan_radeon.a src/amd/common/libamd_common.a
         src/amd/compiler/libaco.a src/amd/addrlib/libaddrlib.a src/vulkan/util/libvulkan_util.a
